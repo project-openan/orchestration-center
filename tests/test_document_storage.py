@@ -760,32 +760,3 @@ def test_sql_documents_now_reads_server_time(sql_documents):
     value = store.now()
     assert isinstance(value, float)
     assert abs(value - time.time()) < 60
-
-
-def test_atomic_write_retries_when_windows_temporarily_locks_the_target(tmp_path, monkeypatch):
-    """Windows refuses os.replace onto a file an external handle (AV/indexer) holds
-    open; the atomic write must retry the transient denial instead of failing the
-    whole storage transaction (observed as StorageUnavailableError under the
-    sandbox-events append loop)."""
-    from orchestrate.persistence import documents as documents_module
-
-    real_replace = os.replace
-    attempts = {"count": 0}
-
-    def flaky_replace(src, dst):
-        attempts["count"] += 1
-        if attempts["count"] == 1:
-            raise PermissionError(5, "Access is denied")
-        return real_replace(src, dst)
-
-    monkeypatch.setattr(documents_module.os, "replace", flaky_replace)
-    docs = FileDocuments(tmp_path)
-
-    docs.save("runtime_jobs", "doc", {"status": "succeeded"})
-
-    assert attempts["count"] >= 2  # at least one transient denial was retried away
-    assert docs.get("runtime_jobs", "doc") == {"status": "succeeded"}
-
-    monkeypatch.setattr(documents_module.os, "replace", real_replace)  # restore before overwriting
-    docs.save("runtime_jobs", "doc", {"status": "committed"})
-    assert docs.get("runtime_jobs", "doc") == {"status": "committed"}

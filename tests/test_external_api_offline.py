@@ -600,6 +600,487 @@ class TestOrchestrateSopCatalogGate:
 
 
 # ===========================================================================
+# 11. Error-contract completion: every endpoint must map storage/unexpected
+#     failures to stable HTTP statuses, and honour the documented inputs.
+# ===========================================================================
+
+import anyio  # noqa: E402
+import hashlib  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from fastapi import HTTPException  # noqa: E402
+from fastapi.responses import Response  # noqa: E402
+from orchestrate.persistence.errors import StorageUnavailableError  # noqa: E402
+
+
+def _recording_save():
+    saved = []
+
+    def handle(psop):
+        saved.append(psop.id)
+        return psop.id
+
+    return SimpleNamespace(handle=handle), saved
+
+
+class TestOrchestrateSopErrorContract:
+    def test_invalid_json_body_rejected_with_400(self, client):
+        resp = client.post(
+            "/api/v1/orchestrate/sop",
+            content=b"{not-json",
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Invalid JSON body"
+
+    def test_oversized_upload_rejected_with_413(self, client, monkeypatch):
+        monkeypatch.setattr("orchestrate.server.external_api.MAX_FILE_SIZE_BYTES", 8)
+        resp = client.post(
+            "/api/v1/orchestrate/sop",
+            files={"file": ("notes.txt", b"x" * 100, "text/plain")},
+        )
+        assert resp.status_code == 413
+        assert resp.json()["detail"] == "File too large"
+
+    def test_pdf_without_pdf_magic_rejected_with_400(self, client):
+        resp = client.post(
+            "/api/v1/orchestrate/sop",
+            files={"file": ("fake.pdf", b"plain text pretending", "application/pdf")},
+        )
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Not a valid PDF file"
+
+    def test_pdf_missing_flow_chapter_rejected_with_400(self, client, monkeypatch):
+        parser = MagicMock()
+        parser.parse_pdf_chapter.return_value = ""
+        with patch("orchestrate.server.external_api.vision_profile", return_value=None), \
+             patch("orchestrate.server.external_api.SolutionPackageParser", return_value=parser):
+            resp = client.post(
+                "/api/v1/orchestrate/sop",
+                files={"file": ("manual.pdf", b"%PDF-1.4 minimal", "application/pdf")},
+            )
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Chapter '5. Interaction Flow' not found in PDF"
+        parser.parse_pdf_chapter.assert_called_once()
+
+    def test_pdf_parsing_valueerror_maps_to_400(self, client, monkeypatch):
+        parser = MagicMock()
+        parser.parse_pdf_chapter.side_effect = ValueError("encrypted pdf")
+        with patch("orchestrate.server.external_api.vision_profile", return_value=None), \
+             patch("orchestrate.server.external_api.SolutionPackageParser", return_value=parser):
+            resp = client.post(
+                "/api/v1/orchestrate/sop",
+                files={"file": ("manual.pdf", b"%PDF-1.4", "application/pdf")},
+            )
+        assert resp.status_code == 400
+        assert "PDF parsing failed" in resp.json()["detail"]
+
+    def test_pdf_parsing_unexpected_error_maps_to_500(self, client, monkeypatch):
+        parser = MagicMock()
+        parser.parse_pdf_chapter.side_effect = RuntimeError("lib crash")
+        with patch("orchestrate.server.external_api.vision_profile", return_value=None), \
+             patch("orchestrate.server.external_api.SolutionPackageParser", return_value=parser):
+            resp = client.post(
+                "/api/v1/orchestrate/sop",
+                files={"file": ("manual.pdf", b"%PDF-1.4", "application/pdf")},
+            )
+        assert resp.status_code == 500
+        assert resp.json()["detail"].startswith("PDF parsing failed")
+
+    def test_pdf_upload_generates_workflow_without_user_intent(self, client, monkeypatch):
+        mock_psop = MagicMock()
+        mock_psop.model_dump.return_value = _make_psop_dict()
+        parser = MagicMock()
+        parser.parse_pdf_chapter.return_value = "5. Interaction Flow\nstep 1"
+        handler, saved = _recording_save()
+        with patch("orchestrate.server.external_api.vision_profile", return_value=None), \
+             patch("orchestrate.server.external_api.SolutionPackageParser", return_value=parser), \
+             patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards, \
+             patch("orchestrate.server.external_api.PsopGenerator") as gen_class, \
+             patch("orchestrate.core.shared_handlers.SharedHandlers._save_handle", handler):
+            cards.return_value = []
+            gen = MagicMock()
+            gen.generate_psop_workflow.return_value = mock_psop
+            gen_class.return_value = gen
+            resp = client.post(
+                "/api/v1/orchestrate/sop",
+                files={"file": ("install guide.pdf", b"%PDF-1.4", "application/pdf")},
+            )
+        assert resp.status_code == 201
+        assert resp.json()["data"] == _make_psop_dict()
+        assert len(saved) == 1
+        # PDF-derived SOP is design-time material, not runtime user intent.
+        assert mock_psop.user_intent is None
+        assert mock_psop.related_preflow is not None
+
+    def test_pdf_visual_profile_runs_visual_chapter_and_marks_generation(self, client, monkeypatch):
+        mock_psop = MagicMock()
+        mock_psop.model_dump.return_value = _make_psop_dict()
+        parser = MagicMock()
+        handler, saved = _recording_save()
+        with patch("orchestrate.server.external_api.vision_profile", return_value=object()), \
+             patch("orchestrate.server.external_api.parse_visual_chapter",
+                   return_value=(None, "visual chapter md")), \
+             patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards, \
+             patch("orchestrate.server.external_api.PsopGenerator") as gen_class, \
+             patch("orchestrate.core.shared_handlers.SharedHandlers._save_handle", handler):
+            cards.return_value = []
+            gen = MagicMock()
+            gen.generate_psop_workflow.return_value = mock_psop
+            gen_class.return_value = gen
+            resp = client.post(
+                "/api/v1/orchestrate/sop",
+                files={"file": ("scan.pdf", b"%PDF-1.4", "application/pdf")},
+            )
+        assert resp.status_code == 201
+        parser.parse_pdf_chapter.assert_not_called()
+        assert gen.generate_psop_workflow.call_args.kwargs.get("visual_spg") is True
+
+    def test_sop_requires_content_or_file(self, client):
+        resp = client.post("/api/v1/orchestrate/sop", data={})
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Either sop_content or file upload is required"
+
+    def test_sop_503_when_slot_is_busy(self, client, monkeypatch):
+        monkeypatch.setattr("orchestrate.server.external_api.sop_semaphore", anyio.Semaphore(0))
+        resp = client.post("/api/v1/orchestrate/sop", json={"sop_content": "Step 1"})
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == "Server is busy"
+
+
+class TestOrchestrateIntentErrorContract:
+    def test_intent_503_when_slot_is_busy(self, client, monkeypatch):
+        monkeypatch.setattr("orchestrate.server.external_api.intent_semaphore", anyio.Semaphore(0))
+        resp = client.post("/api/v1/orchestrate/intent", json={"intent": "optimize"})
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == "Server is busy"
+
+    def test_intent_http_exception_passes_through(self, client, monkeypatch):
+        def no_context(options, entry):
+            raise HTTPException(status_code=404, detail="No available agents found")
+
+        monkeypatch.setattr("orchestrate.server.external_api.prepare_generation", no_context)
+        resp = client.post("/api/v1/orchestrate/intent", json={"intent": "optimize"})
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "No available agents found"
+
+
+class TestGetPsopRevisionContract:
+    def test_unknown_revision_in_archive_is_404(self, client, monkeypatch):
+        monkeypatch.setattr("orchestrate.server.external_api.observation_enabled", lambda: True)
+        monkeypatch.setattr(
+            "orchestrate.server.external_api.observation_store_for_read",
+            lambda: SimpleNamespace(version=lambda psop_id, revision: None),
+        )
+        missing = hashlib.sha256(b"gone").hexdigest()
+        resp = client.get("/api/v1/orchestrate/psop/psop-001", params={"revision": missing})
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "PSOP revision not found"
+
+    def test_plain_read_without_archive_keeps_message_contract(self, client, monkeypatch):
+        mock_psop = MagicMock()
+        mock_psop.model_dump.return_value = _make_psop_dict()
+        with patch("orchestrate.server.external_api.observation_enabled", lambda: False), \
+             patch("orchestrate.server.external_api.SharedHandlers") as mock_shared:
+            mock_retrieval = MagicMock()
+            mock_retrieval.get_psop_by_id.return_value = mock_psop
+            mock_shared.retrieval.return_value = mock_retrieval
+            resp = client.get("/api/v1/orchestrate/psop/psop-001")
+        assert resp.status_code == 200
+        assert resp.json()["data"] == _make_psop_dict()
+        assert resp.json()["message"] == "PSOP psop-001 retrieved"
+
+
+class TestStorageErrorMapping:
+    def test_bpmn_storage_outage_maps_to_503(self, client):
+        with patch("orchestrate.server.external_api.SharedHandlers") as mock_shared:
+            mock_retrieval = MagicMock()
+            mock_retrieval.get_psop_by_id.side_effect = StorageUnavailableError("db down")
+            mock_shared.retrieval.return_value = mock_retrieval
+            resp = client.get("/api/v1/orchestrate/psop/psop-001/bpmn")
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == "Storage backend unavailable"
+
+    def test_search_http_exception_passes_through(self, client):
+        with patch("orchestrate.server.external_api.SharedHandlers") as mock_shared:
+            mock_retrieval = MagicMock()
+            mock_retrieval.retrieve_psop_by_intent_topn.side_effect = HTTPException(
+                status_code=404, detail="No available agents found")
+            mock_shared.retrieval.return_value = mock_retrieval
+            resp = client.post("/api/v1/orchestrate/search", json={"intent": "summarize"})
+        assert resp.status_code == 404
+
+    def test_search_storage_outage_maps_to_503(self, client):
+        with patch("orchestrate.server.external_api.SharedHandlers") as mock_shared:
+            mock_retrieval = MagicMock()
+            mock_retrieval.retrieve_psop_by_intent_topn.side_effect = StorageUnavailableError("db down")
+            mock_shared.retrieval.return_value = mock_retrieval
+            resp = client.post("/api/v1/orchestrate/search", json={"intent": "summarize"})
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == "Storage backend unavailable"
+
+    def test_execute_storage_outage_maps_to_503(self, client):
+        with patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as dispatch:
+            dispatch.side_effect = StorageUnavailableError("db down")
+            resp = client.post("/api/v1/orchestrate/execute", json={"task": "do it"})
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == "Storage backend unavailable"
+
+    def test_execute_unexpected_failure_maps_to_500(self, client):
+        with patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as dispatch:
+            dispatch.side_effect = RuntimeError("boom")
+            resp = client.post("/api/v1/orchestrate/execute", json={"task": "do it"})
+        assert resp.status_code == 500
+        assert "Workflow execution failed" in resp.json()["detail"]
+
+    def test_execute_by_id_storage_outage_maps_to_503(self, client):
+        with patch("orchestrate.server.external_api.SharedHandlers") as mock_shared, \
+             patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as dispatch:
+            mock_retrieval = MagicMock()
+            mock_retrieval.get_psop_by_id.return_value = MagicMock(name="Test WF")
+            mock_shared.retrieval.return_value = mock_retrieval
+            dispatch.side_effect = StorageUnavailableError("db down")
+            resp = client.get("/api/v1/orchestrate/execute/psop-001")
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == "Storage backend unavailable"
+
+    def test_execute_by_id_unexpected_failure_maps_to_500(self, client):
+        with patch("orchestrate.server.external_api.SharedHandlers") as mock_shared, \
+             patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as dispatch:
+            mock_retrieval = MagicMock()
+            mock_retrieval.get_psop_by_id.return_value = MagicMock(name="Test WF")
+            mock_shared.retrieval.return_value = mock_retrieval
+            dispatch.side_effect = RuntimeError("boom")
+            resp = client.get("/api/v1/orchestrate/execute/psop-001")
+        assert resp.status_code == 500
+        assert "Workflow execution failed" in resp.json()["detail"]
+
+
+class TestBusySlotRejection:
+    def test_execute_503_when_slot_is_busy(self, client, monkeypatch):
+        monkeypatch.setattr("orchestrate.server.external_api.execute_semaphore", anyio.Semaphore(0))
+        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards:
+            cards.return_value = []
+            resp = client.post("/api/v1/orchestrate/execute", json={"task": "do it"})
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == "Server is busy"
+
+    def test_execute_by_id_503_when_slot_is_busy(self, client, monkeypatch):
+        monkeypatch.setattr("orchestrate.server.external_api.execute_semaphore", anyio.Semaphore(0))
+        with patch("orchestrate.server.external_api.SharedHandlers") as mock_shared:
+            mock_retrieval = MagicMock()
+            mock_retrieval.get_psop_by_id.return_value = MagicMock(name="Test WF")
+            mock_shared.retrieval.return_value = mock_retrieval
+            resp = client.get("/api/v1/orchestrate/execute/psop-001")
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == "Server is busy"
+
+
+class TestClusterCursorResume:
+    def test_execute_returns_resumed_stream_for_last_event_id(self, client, monkeypatch):
+        resumed = Response(content=b"resumed-cursor", status_code=200)
+
+        async def fake_resume(request):
+            return resumed
+
+        monkeypatch.setattr("orchestrate.server.sse_executor.resume_execution_sse", fake_resume)
+        resp = client.post("/api/v1/orchestrate/execute", json={"task": "do it"})
+        assert resp.status_code == 200
+        assert resp.text == "resumed-cursor"
+
+    def test_execute_by_id_returns_resumed_stream_for_last_event_id(self, client, monkeypatch):
+        resumed = Response(content=b"resumed-cursor", status_code=200)
+
+        async def fake_resume(request):
+            return resumed
+
+        monkeypatch.setattr("orchestrate.server.sse_executor.resume_execution_sse", fake_resume)
+        resp = client.get("/api/v1/orchestrate/execute/psop-001")
+        assert resp.status_code == 200
+        assert resp.text == "resumed-cursor"
+
+
+class TestExecutionRecordObservation:
+    def test_list_executions_http_exception_passes_through(self, client, monkeypatch):
+        handler = MagicMock()
+        handler.handle.return_value = []
+        monkeypatch.setattr("orchestrate.server.external_api.get_storage_handler",
+                            lambda interface_type: handler)
+
+        def explode(records):
+            raise HTTPException(status_code=404, detail="No available agents found")
+
+        monkeypatch.setattr("orchestrate.server.external_api.merge_observed_records", explode)
+        resp = client.get("/api/v1/executions")
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "No available agents found"
+
+    def test_get_execution_serves_auto_reported_runs_from_observation(self, client, monkeypatch):
+        observed = {"execution_id": "obs-1", "source": "urn:openan:host:test"}
+        monkeypatch.setattr("orchestrate.server.external_api.observed_detail",
+                            lambda execution_id: observed)
+        resp = client.get("/api/v1/executions/obs-1")
+        assert resp.status_code == 200
+        assert resp.json()["data"]["source"] == "urn:openan:host:test"
+
+    def test_get_execution_hides_history_of_other_principals(self, monkeypatch):
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def act_as_user(request, call_next):
+            from orchestrate.server.auth import SessionIdentity
+            request.state.user_identity = SessionIdentity("fixture-admin", "admin")
+            return await call_next(request)
+
+        app.include_router(router)
+        client = TestClient(app, raise_server_exceptions=False)
+        monkeypatch.setattr("orchestrate.server.external_api.observed_detail",
+                            lambda execution_id: None)
+        other_job = {"deletion_requested": False, "principal": "user:someone-else"}
+        monkeypatch.setattr(
+            "orchestrate.server.durable_api.current_context",
+            lambda: SimpleNamespace(
+                documents=SimpleNamespace(get=lambda kind, execution_id: other_job)),
+        )
+        resp = client.get("/api/v1/executions/foreign-run")
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Execution not found"
+
+
+# ===========================================================================
+# 12. Generation-option validation, role-generation mapping, and the
+#     machine-identity reporting-source contract on the PSOP read path.
+# ===========================================================================
+
+from orchestrate.core.role_generation import RoleGenerationError  # noqa: E402
+from orchestrate.server.external_auth import MachineIdentity  # noqa: E402
+
+
+def _machine_identity_client():
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def act_as_machine(request, call_next):
+        request.state.machine_identity = MachineIdentity("integration-host")
+        return await call_next(request)
+
+    app.include_router(router)
+    return TestClient(app, raise_server_exceptions=False)
+
+
+class TestOrchestrateSopOptionValidation:
+    def test_unknown_binding_in_json_body_is_422(self, client):
+        resp = client.post("/api/v1/orchestrate/sop", json={"binding": "bogus"})
+        assert resp.status_code == 422
+        assert resp.json()["detail"] == "Invalid generation options"
+
+    def test_unknown_binding_in_form_is_422(self, client):
+        resp = client.post("/api/v1/orchestrate/sop", data={"binding": "bogus"})
+        assert resp.status_code == 422
+        assert resp.json()["detail"] == "Invalid generation options"
+
+    def test_role_generation_error_maps_to_contract_code(self, client, monkeypatch):
+        def reject(options, entry):
+            raise RoleGenerationError("INVALID_ROLE_SKILL", "skill not approved")
+
+        monkeypatch.setattr("orchestrate.server.external_api.prepare_generation", reject)
+        resp = client.post("/api/v1/orchestrate/sop", json={"sop_content": "Step 1"})
+        assert resp.status_code == 422
+        assert resp.json()["detail"]["code"] == "INVALID_ROLE_SKILL"
+
+
+class TestOrchestrateIntentOptionValidation:
+    def test_role_generation_error_maps_to_contract_code(self, client, monkeypatch):
+        def reject(options, entry):
+            raise RoleGenerationError("INVALID_ROLE_SKILL", "skill not approved")
+
+        monkeypatch.setattr("orchestrate.server.external_api.prepare_generation", reject)
+        resp = client.post("/api/v1/orchestrate/intent", json={"intent": "optimize"})
+        assert resp.status_code == 422
+        assert resp.json()["detail"]["code"] == "INVALID_ROLE_SKILL"
+
+
+class TestGetPsopArchiveContract:
+    def test_stale_revision_against_current_psop_is_404(self, client, monkeypatch):
+        current = PSOP(id="wf-live", name="Live", steps=[])
+        with patch("orchestrate.server.external_api.observation_enabled", lambda: False), \
+             patch("orchestrate.server.external_api.SharedHandlers") as mock_shared:
+            mock_retrieval = MagicMock()
+            mock_retrieval.get_psop_by_id.return_value = current
+            mock_shared.retrieval.return_value = mock_retrieval
+            stale = hashlib.sha256(b"stale").hexdigest()
+            resp = client.get("/api/v1/orchestrate/psop/wf-live", params={"revision": stale})
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "PSOP revision not found"
+
+    def test_archived_version_is_stamped_with_reporting_source(self, monkeypatch):
+        client = _machine_identity_client()
+        revision = hashlib.sha256(b"published").hexdigest()
+        version = {"id": "wf-live", "revision": revision, "name": "Live"}
+        with patch("orchestrate.server.external_api.observation_enabled", lambda: True), \
+             patch("orchestrate.server.external_api.observation_store_for_read",
+                   lambda: SimpleNamespace(version=lambda psop_id, rev: version)):
+            resp = client.get("/api/v1/orchestrate/psop/wf-live", params={"revision": revision})
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["revision"] == revision
+        assert data["execution_reporting_source"].startswith("urn:openan:host:identity-")
+
+    def test_plain_read_marks_reporting_source_for_machine_identity(self, monkeypatch):
+        client = _machine_identity_client()
+        psop = PSOP(id="wf-live", name="Live", steps=[])
+        revision = hashlib.sha256(b"published").hexdigest()
+        with patch("orchestrate.server.external_api.observation_enabled", lambda: True), \
+             patch("orchestrate.server.external_api.observation_store_for_read",
+                   lambda: SimpleNamespace(published_revision=lambda workflow: revision)), \
+             patch("orchestrate.server.external_api.SharedHandlers") as mock_shared:
+            mock_retrieval = MagicMock()
+            mock_retrieval.get_psop_by_id.return_value = psop
+            mock_shared.retrieval.return_value = mock_retrieval
+            resp = client.get("/api/v1/orchestrate/psop/wf-live")
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["revision"] == revision
+        assert data["execution_reporting_source"].startswith("urn:openan:host:identity-")
+
+    def test_get_psop_storage_outage_maps_to_503(self, client):
+        with patch("orchestrate.server.external_api.SharedHandlers") as mock_shared:
+            mock_retrieval = MagicMock()
+            mock_retrieval.get_psop_by_id.side_effect = StorageUnavailableError("db down")
+            mock_shared.retrieval.return_value = mock_retrieval
+            resp = client.get("/api/v1/orchestrate/psop/psop-001")
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == "Storage backend unavailable"
+
+
+class TestExecutionRecordStorageOutage:
+    def test_list_executions_storage_outage_maps_to_503(self, client, monkeypatch):
+        def outage(interface_type):
+            raise StorageUnavailableError("db down")
+
+        monkeypatch.setattr("orchestrate.server.external_api.get_storage_handler", outage)
+        resp = client.get("/api/v1/executions")
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == "Storage backend unavailable"
+
+    def test_get_execution_storage_outage_maps_to_503(self, client, monkeypatch):
+        monkeypatch.setattr("orchestrate.server.external_api.observed_detail",
+                            lambda execution_id: None)
+        monkeypatch.setattr(
+            "orchestrate.server.durable_api.current_context",
+            lambda: SimpleNamespace(documents=SimpleNamespace(get=lambda kind, eid: None)),
+        )
+
+        def outage(interface_type):
+            raise StorageUnavailableError("db down")
+
+        monkeypatch.setattr("orchestrate.server.external_api.get_storage_handler", outage)
+        resp = client.get("/api/v1/executions/e1")
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == "Storage backend unavailable"
+
+
+# ===========================================================================
 # 10. Dispatch-time role resolution threading through the execute endpoints
 # ===========================================================================
 

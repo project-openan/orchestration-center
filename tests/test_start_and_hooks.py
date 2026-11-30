@@ -292,3 +292,251 @@ class TestValidateBeforeSave:
             call_kwargs = mock_input_cls.call_args[1]
             assert call_kwargs["step_security"] == {}
             assert call_kwargs["agent_security"] == {}
+
+
+# ===========================================================================
+# start.py completion: composition-root branches and the direct-exec banner.
+# ===========================================================================
+
+from pathlib import Path  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from common.log.audit_logger import OperationResult  # noqa: E402
+
+
+def test_seed_admin_declines_when_users_already_exist(monkeypatch):
+    from orchestrate import start as start_module
+
+    users = SimpleNamespace(has_any=lambda: True)
+    monkeypatch.setattr(start_module, "current_context", lambda: SimpleNamespace(users=users))
+
+    assert start_module.seed_admin_if_empty("synthetic") is False
+
+
+def test_seed_admin_creates_the_first_operator_account(monkeypatch):
+    from orchestrate import start as start_module
+
+    created = {}
+
+    def create(username, password, role, admin):
+        created.update(username=username, role=role, admin=admin)
+        return True
+
+    users = SimpleNamespace(has_any=lambda: False, create=create)
+    monkeypatch.setattr(start_module, "current_context", lambda: SimpleNamespace(users=users))
+
+    assert start_module.seed_admin_if_empty("Synthetic!Boot1") is True
+    assert created == {"username": "admin", "role": "admin", "admin": True}
+
+
+def test_initialize_storage_skips_seeding_when_users_already_exist(monkeypatch):
+    from orchestrate import start as start_module
+
+    storage = MagicMock()
+    storage.has_users = True
+    storage.users.has_any.return_value = True
+    storage.mode = "file"
+    monkeypatch.setattr(start_module, "build_context", lambda conf=None: storage)
+    monkeypatch.setattr(start_module, "configure_context", lambda context: context)
+    seeding = []
+    monkeypatch.setattr(start_module, "seed_admin_if_empty",
+                        lambda password: seeding.append(password))
+
+    assert start_module.initialize_storage({"persistence_mode": "file"}) is storage
+    assert seeding == []
+
+
+def test_initialize_storage_reports_a_created_default_admin(monkeypatch):
+    from orchestrate import start as start_module
+
+    storage = MagicMock()
+    storage.has_users = True
+    storage.users.has_any.return_value = False
+    storage.mode = "file"
+    monkeypatch.setattr(start_module, "build_context", lambda conf=None: storage)
+    monkeypatch.setattr(start_module, "configure_context", lambda context: context)
+    monkeypatch.setattr(start_module, "seed_admin_if_empty", lambda password: True)
+    monkeypatch.setattr(start_module, "initial_admin_password", lambda conf: "synthetic")
+
+    assert start_module.initialize_storage({"persistence_mode": "file"}) is storage
+
+
+def test_main_exits_on_preflight_failure(monkeypatch):
+    from orchestrate import start as start_module
+    from orchestrate.server.security_preflight import SecurityPreflightError
+
+    monkeypatch.setattr(start_module, "get_conf", lambda: {
+        "enable_https": "false", "ip": "127.0.0.1", "port": "5001"})
+    monkeypatch.setattr(start_module, "validate_storage_mode", lambda: None)
+
+    def refuses(conf):
+        raise SecurityPreflightError("no authentication configured")
+
+    monkeypatch.setattr(start_module, "security_preflight", refuses)
+    with pytest.raises(SystemExit):
+        start_module.main()
+
+
+def test_ssl_context_advertises_alpn_protocols():
+    from orchestrate.start import customized_create_ssl_context
+
+    with patch("ssl.SSLContext") as mock_ctx_class:
+        mock_ctx = MagicMock()
+        mock_ctx_class.return_value = mock_ctx
+        result = customized_create_ssl_context(
+            "/fake/cert.cer", "/fake/key.pem", None,
+            ssl.PROTOCOL_TLS_SERVER, ssl.CERT_REQUIRED,
+            None, None,
+            alpn_protocols=["h2", "http/1.1"],
+        )
+    assert result is mock_ctx
+    mock_ctx.set_alpn_protocols.assert_called_once_with(["h2", "http/1.1"])
+
+
+def test_initialize_storage_proves_backend_then_skips_declined_seed(monkeypatch):
+    from orchestrate import start as start_module
+
+    storage = MagicMock()
+    storage.has_users = True
+    storage.users.has_any.return_value = False
+    storage.mode = "file"
+    monkeypatch.setattr(start_module, "build_context", lambda conf=None: storage)
+    monkeypatch.setattr(start_module, "configure_context", lambda context: context)
+    monkeypatch.setattr(start_module, "seed_admin_if_empty", lambda password: False)
+    monkeypatch.setattr(start_module, "initial_admin_password", lambda conf: "synthetic")
+
+    result = start_module.initialize_storage({"persistence_mode": "file"})
+
+    assert result is storage
+    storage.check_ready.assert_called_once()
+    storage.initialize.assert_called_once()
+
+
+def _patch_main_dependencies(monkeypatch):
+    from orchestrate import start as start_module
+
+    monkeypatch.setattr(start_module, "get_conf", lambda: {
+        "enable_https": "false", "ip": "127.0.0.1", "port": "5001"})
+    monkeypatch.setattr(start_module, "validate_storage_mode", lambda: None)
+    monkeypatch.setattr(start_module, "security_preflight",
+                        lambda conf: SimpleNamespace(warnings=[]))
+    monkeypatch.setattr(start_module, "validate_retrieval_config", lambda conf: None)
+
+
+def test_main_exits_when_retrieval_config_is_invalid(monkeypatch):
+    from orchestrate import start as start_module
+
+    _patch_main_dependencies(monkeypatch)
+
+    def invalid(server_config):
+        raise ValueError("retrieval model unavailable")
+
+    monkeypatch.setattr(start_module, "validate_retrieval_config", invalid)
+    with pytest.raises(SystemExit):
+        start_module.main()
+
+
+def _https_storage(monkeypatch):
+    from orchestrate import start as start_module
+
+    storage = MagicMock()
+    storage.has_users = False
+    storage.mode = "file"
+    monkeypatch.setattr(start_module, "initialize_storage", lambda server_config: storage)
+    monkeypatch.setattr(start_module, "get_conf", lambda: {
+        "enable_https": "true", "ip": "127.0.0.1", "port": "5001"})
+    validator = MagicMock()
+    validator.validate.return_value = SimpleNamespace(is_valid=True, message="")
+    monkeypatch.setattr(start_module, "CertValidator", lambda conf_obj: validator)
+    conf_obj = MagicMock()
+    monkeypatch.setattr(start_module, "get_conf_singleton", lambda: conf_obj)
+    monkeypatch.setattr(start_module, "set_ssl_folder_permissions", lambda: None)
+    return conf_obj
+
+
+def test_main_exits_when_certificate_is_invalid(monkeypatch):
+    from orchestrate import start as start_module
+
+    _patch_main_dependencies(monkeypatch)
+    _https_storage(monkeypatch)
+    validator = MagicMock()
+    validator.validate.return_value = SimpleNamespace(is_valid=False, message="cert expired")
+    monkeypatch.setattr(start_module, "CertValidator", lambda conf_obj: validator)
+
+    with pytest.raises(SystemExit):
+        start_module.main()
+
+
+def test_main_starts_the_custom_uvicorn_server_for_https(monkeypatch):
+    from orchestrate import start as start_module
+
+    _patch_main_dependencies(monkeypatch)
+    conf_obj = _https_storage(monkeypatch)
+    started = {}
+
+    class _Server:
+        def __init__(self, server_config, conf_obj):
+            started["server_config"] = server_config
+            started["conf_obj"] = conf_obj
+
+        def run(self):
+            started["ran"] = True
+
+    monkeypatch.setattr(start_module, "CustomUvicornServer", _Server)
+    start_module.main()
+
+    assert started["ran"] is True
+    assert started["server_config"]["port"] == "5001"
+    assert started["conf_obj"] is conf_obj
+
+
+def test_main_audits_and_exits_when_the_https_server_fails(monkeypatch):
+    from orchestrate import start as start_module
+
+    _patch_main_dependencies(monkeypatch)
+    _https_storage(monkeypatch)
+
+    class _Server:
+        def __init__(self, server_config, conf_obj):
+            pass
+
+        def run(self):
+            raise RuntimeError("bind failed")
+
+    monkeypatch.setattr(start_module, "CustomUvicornServer", _Server)
+    audit_calls = []
+    monkeypatch.setattr(start_module, "audit_logger",
+                        SimpleNamespace(audit=audit_calls.append))
+
+    with pytest.raises(SystemExit):
+        start_module.main()
+
+    assert audit_calls[0]["result"] == OperationResult.FAILURE
+    assert audit_calls[0]["details"]["port"] == "5001"
+
+
+def test_direct_execution_prints_banner_then_starts_the_server(monkeypatch):
+    from orchestrate import start as start_module
+
+    source = Path(start_module.__file__).read_text(encoding="utf-8")
+    storage = SimpleNamespace(has_users=False, mode="file",
+                              check_ready=lambda: None, initialize=lambda: None,
+                              close=lambda: None)
+    monkeypatch.setattr("common.util.config_util.get_conf", lambda: {
+        "enable_https": "false", "ip": "127.0.0.1", "port": "5001"})
+    monkeypatch.setattr("common.util.persistence_mode.validate_storage_mode", lambda: None)
+    monkeypatch.setattr("orchestrate.server.security_preflight.security_preflight",
+                        lambda conf: SimpleNamespace(warnings=[]))
+    monkeypatch.setattr("orchestrate.core.psop_vector_index.validate_retrieval_config",
+                        lambda conf: None)
+    monkeypatch.setattr("orchestrate.persistence.build_context", lambda conf=None: storage)
+    monkeypatch.setattr("orchestrate.persistence.configure_context", lambda context: context)
+    run_calls = []
+    monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: run_calls.append(kwargs))
+
+    namespace = {"__name__": "__main__", "__file__": start_module.__file__}
+    exec(compile(source, start_module.__file__, "exec"), namespace)
+
+    assert len(run_calls) == 1
+    assert run_calls[0]["host"] == "127.0.0.1"
+    assert run_calls[0]["port"] == 5001
