@@ -1323,6 +1323,20 @@ const ExecutionCenter = ({ isDark }) => {
         runWorkflow(id);
     }, [runWorkflow]);
 
+    // Exact search lands on a concrete workflow, so it gets the same start
+    // paths as the match list: role workflows go through the preview/confirm
+    // chain, the rest dispatch the stored snapshot to the host the PSOP names.
+    // No target agent is chosen here; the centre derives it from the PSOP.
+    const executeSelectedWorkflow = useCallback(() => {
+        if (!selectedId || isRunning || isDispatching) return;
+        if (selectedWorkflow?.binding === 'role') {
+            startRoleWorkflowFromList(selectedId);
+            return;
+        }
+        startExecution(selectedId);
+    }, [selectedId, selectedWorkflow, isRunning, isDispatching,
+        startExecution, startRoleWorkflowFromList]);
+
     useEffect(() => {
         return () => {
             if (eventSource) eventSource.close();
@@ -1497,13 +1511,27 @@ const ExecutionCenter = ({ isDark }) => {
                             </button>
                         </>
                     ) : (
-                        <button
-                            onClick={clearFilters}
-                            className="flex items-center gap-2 px-5 h-11 bg-zinc-200 dark:bg-zinc-700 hover:bg-zinc-300 dark:hover:bg-zinc-600 text-zinc-700 dark:text-zinc-300 rounded-xl text-sm font-medium transition-all active:scale-95"
-                        >
-                            <X size={15} />
-                            {t('execution.clear_filters')}
-                        </button>
+                        <>
+                            <button
+                                onClick={executeSelectedWorkflow}
+                                disabled={!selectedId || isRunning || isDispatching}
+                                className="flex items-center gap-2 px-5 h-11 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-sm font-medium transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed shadow-md shadow-emerald-500/20"
+                            >
+                                {isRunning && runningId === selectedId
+                                    ? <Loader size={15} className="animate-spin" />
+                                    : <Play size={15} fill="currentColor" />}
+                                {isRunning && runningId === selectedId
+                                    ? t('execution.executing')
+                                    : t('execution.execute')}
+                            </button>
+                            <button
+                                onClick={clearFilters}
+                                className="flex items-center gap-2 px-5 h-11 bg-zinc-200 dark:bg-zinc-700 hover:bg-zinc-300 dark:hover:bg-zinc-600 text-zinc-700 dark:text-zinc-300 rounded-xl text-sm font-medium transition-all active:scale-95"
+                            >
+                                <X size={15} />
+                                {t('execution.clear_filters')}
+                            </button>
+                        </>
                     )}
 
                     {selectedExecutionId && observation?.incomplete && (
