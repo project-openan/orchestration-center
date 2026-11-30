@@ -649,27 +649,19 @@ const OrchestrationCenter = ({ isDark, mode }) => {
 
             case 'packages':
                 return (
-                    <div className="flex h-full flex-col">
-                        <div className="px-6 pt-4">
-                            <GenerationMode value={generationBinding} onChange={setGenerationBinding} disabled={loading} />
-                            {generationError && <p role="alert" className="mt-2 text-sm text-rose-600">{generationError}</p>}
-                        </div>
-                        <div className="min-h-0 flex-1">
-                            <SolutionPackages
-                                onBack={() => setActiveView('welcome')}
-                                onImportPdf={handleImportPdfFromPackage}
-                                onViewWorkflow={(wfId) => {
-                                    setDetailBackView('packages');
-                                    setSelectedId(wfId);
-                                    setActiveView('detail');
-                                }}
-                                loading={loading && loadingStatus !== LOADING_STAGES.IDLE}
-                                loadingStatus={loadingStatus}
-                                progress={progress}
-                                t={t}
-                            />
-                        </div>
-                    </div>
+                    <SolutionPackages
+                        onBack={() => setActiveView('welcome')}
+                        onImportPdf={handleImportPdfFromPackage}
+                        onViewWorkflow={(wfId) => {
+                            setDetailBackView('packages');
+                            setSelectedId(wfId);
+                            setActiveView('detail');
+                        }}
+                        loading={loading && loadingStatus !== LOADING_STAGES.IDLE}
+                        loadingStatus={loadingStatus}
+                        progress={progress}
+                        t={t}
+                    />
                 );
 
 case 'ai':

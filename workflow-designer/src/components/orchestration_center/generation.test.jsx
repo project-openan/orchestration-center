@@ -69,18 +69,20 @@ it('shows structured errors without silently falling back and permits explicit i
     expect(generateWorkflowFromIntent).toHaveBeenLastCalledWith('Analyze', undefined, { binding: 'instance' });
 });
 
-it('submits a PDF in role mode with one request and leaves capability loading to the backend', async () => {
+it.each(['role', 'instance'])('submits a PDF in %s mode using the single generation selector', async binding => {
     const file = new File(['pdf'], 'demo.pdf', { type: 'application/pdf' });
     generateSpgFromPdf.mockResolvedValueOnce({ id: 'wf', name: 'SPG', steps: [] });
     await click('orchestration.method_import');
+    const selectors = container.querySelectorAll('select[aria-label="orchestration.generationMode"]');
+    expect(selectors).toHaveLength(1);
     await act(async () => {
-        const select = container.querySelector('select');
-        select.value = 'role';
+        const [select] = selectors;
+        select.value = binding;
         select.dispatchEvent(new Event('change', { bubbles: true }));
     });
     await act(async () => state.packages.onImportPdf(file));
     expect(getAgentCards).not.toHaveBeenCalled();
-    expect(generateSpgFromPdf).toHaveBeenCalledExactlyOnceWith(file, 'role');
+    expect(generateSpgFromPdf).toHaveBeenCalledExactlyOnceWith(file, binding);
 });
 
 it('shows catalog errors returned by the unified PDF endpoint', async () => {
@@ -90,5 +92,6 @@ it('shows catalog errors returned by the unified PDF endpoint', async () => {
     await click('orchestration.method_import');
     await act(async () => state.packages.onImportPdf(new File(['pdf'], 'demo.pdf', { type: 'application/pdf' })));
     expect(generateSpgFromPdf).toHaveBeenCalledTimes(1);
+    expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
     expect(container.querySelector('[role="alert"]').textContent).toContain('CATALOG_VERSION_UNAVAILABLE');
 });
