@@ -22,9 +22,9 @@ from scripts import batch_spg_to_psop as batch
 def pipeline(tmp_path, monkeypatch):
     psop = PSOP(name='synthetic', steps=[])
     parser, generator = MagicMock(), MagicMock()
-    parser.parse_pdf_chapter.return_value = '# Synthetic business process'
-    generator.generate_psop_workflow.return_value = psop
-    monkeypatch.setattr(batch, 'SolutionPackageParser', lambda: parser)
+    parser.return_value = '# Synthetic business process'
+    generator.generate_from_sop_text.return_value = psop
+    monkeypatch.setattr(batch, 'parse_spg_chapter', parser)
     monkeypatch.setattr(batch, 'PsopGenerator', lambda: generator)
     repository = FilePsopRepository(WorkflowStorage(str(tmp_path/'target')))
     context = SimpleNamespace(psops=repository, mode='file', check_ready=MagicMock(), initialize=MagicMock(), close=MagicMock())
@@ -48,11 +48,11 @@ def test_dry_run_then_real_run_saves_cached_generation(pipeline, monkeypatch):
     assert batch.load_state(pipeline.output)[pipeline.pdf.name]['status'] == 'generated'
     assert pipeline.repository.get(pipeline.psop.id) is None
     pipeline.context.initialize.assert_not_called()
-    pipeline.generator.generate_psop_workflow.reset_mock()
+    pipeline.generator.generate_from_sop_text.reset_mock()
     batch.precheck_llm.reset_mock()
     monkeypatch.setattr(sys, 'argv', pipeline.args)
     assert batch.main() == 0
-    pipeline.generator.generate_psop_workflow.assert_not_called()
+    pipeline.generator.generate_from_sop_text.assert_not_called()
     batch.precheck_llm.assert_not_called()
     assert pipeline.repository.get(pipeline.psop.id) == pipeline.psop
     assert batch.load_state(pipeline.output)[pipeline.pdf.name]['saved_to'] == 'file'
@@ -64,7 +64,7 @@ def test_cached_success_is_replayed_to_a_different_empty_target(pipeline, monkey
     pipeline.context.psops = FilePsopRepository(WorkflowStorage(str(tmp_path/'second-target')))
     assert batch.main() == 0
     assert pipeline.context.psops.get(pipeline.psop.id) == pipeline.psop
-    assert pipeline.generator.generate_psop_workflow.call_count == 1
+    assert pipeline.generator.generate_from_sop_text.call_count == 1
 
 
 @pytest.mark.parametrize('change', ['pdf', 'chapter', 'catalog', 'legacy_state'])
@@ -83,7 +83,7 @@ def test_changed_input_or_unverified_legacy_state_is_not_skipped(pipeline, monke
         batch.save_state(pipeline.output, state)
         (pipeline.output/'generated'/f'{pipeline.pdf.stem}.json').unlink()
     assert batch.main() == 0
-    assert pipeline.generator.generate_psop_workflow.call_count == 2
+    assert pipeline.generator.generate_from_sop_text.call_count == 2
 
 
 def test_storage_failure_retains_export_and_retries_without_llm(pipeline, monkeypatch):
@@ -95,7 +95,7 @@ def test_storage_failure_retains_export_and_retries_without_llm(pipeline, monkey
     assert batch.load_state(pipeline.output)[pipeline.pdf.name]['psop_id'] == pipeline.psop.id
     monkeypatch.setattr(pipeline.repository, 'save', real_save)
     assert batch.main() == 0
-    assert pipeline.generator.generate_psop_workflow.call_count == 1
+    assert pipeline.generator.generate_from_sop_text.call_count == 1
 
 
 def test_user_edit_is_not_overwritten_on_resume(pipeline, monkeypatch):
@@ -120,7 +120,7 @@ def test_missing_checkpoint_after_commit_does_not_generate_duplicate(pipeline, m
     assert batch.main() == 0
     (pipeline.output/batch.STATE_FILE_NAME).unlink()
     assert batch.main() == 0
-    assert pipeline.generator.generate_psop_workflow.call_count == 1
+    assert pipeline.generator.generate_from_sop_text.call_count == 1
     assert len(pipeline.repository.list_summaries()) == 1
 
 
@@ -129,7 +129,7 @@ def test_modified_export_is_not_silently_reused(pipeline, monkeypatch):
     assert batch.main() == 0
     (pipeline.output/'preflow'/f'{pipeline.pdf.stem}.md').write_text('modified', encoding='utf-8')
     assert batch.main() == 0
-    assert pipeline.generator.generate_psop_workflow.call_count == 2
+    assert pipeline.generator.generate_from_sop_text.call_count == 2
 
 
 @pytest.mark.parametrize('value', [[], None, 'invalid', '{broken JSON'])
@@ -139,7 +139,7 @@ def test_invalid_checkpoint_shape_does_not_block_verified_recovery(pipeline, mon
     content = value if value == '{broken JSON' else json.dumps(value)
     (pipeline.output/batch.STATE_FILE_NAME).write_text(content, encoding='utf-8')
     assert batch.main() == 0
-    assert pipeline.generator.generate_psop_workflow.call_count == 1
+    assert pipeline.generator.generate_from_sop_text.call_count == 1
     assert len(pipeline.repository.list_summaries()) == 1
 
 
@@ -150,7 +150,7 @@ def test_invalid_manifest_shape_is_not_reused(pipeline, monkeypatch, value):
     content = value if value == '{broken JSON' else json.dumps(value)
     (pipeline.output/'generated'/f'{pipeline.pdf.stem}.json').write_text(content, encoding='utf-8')
     assert batch.main() == 0
-    assert pipeline.generator.generate_psop_workflow.call_count == 2
+    assert pipeline.generator.generate_from_sop_text.call_count == 2
 
 
 def test_standalone_save_uses_real_file_port_without_web_import(tmp_path):
@@ -169,9 +169,9 @@ from orchestrate.workflow_storage_instance import get_workflow_storage
 root = Path(sys.argv[1])
 context = StorageContext(FilePersistenceBackend(storage=WorkflowStorage(str(root/'store'))))
 psop = PSOP(name='standalone', steps=[])
-with patch.object(batch,'SolutionPackageParser') as parser, patch.object(batch,'PsopGenerator') as generator, patch.object(batch,'build_context',return_value=context):
-    parser.return_value.parse_pdf_chapter.return_value = 'synthetic'
-    generator.return_value.generate_psop_workflow.return_value = psop
+with patch.object(batch,'parse_spg_chapter') as parser, patch.object(batch,'PsopGenerator') as generator, patch.object(batch,'build_context',return_value=context):
+    parser.return_value = 'synthetic'
+    generator.return_value.generate_from_sop_text.return_value = psop
     result = batch.convert_one_pdf(Path('synthetic.pdf'),'chapter',[],1,False,export_dir=root/'output')
 assert result.status == 'success', result.error
 assert context.psops.get(psop.id) == psop

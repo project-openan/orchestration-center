@@ -199,7 +199,7 @@ class TestPlanEndpoint:
             mock_gen = MockGen.return_value
             mock_workflow = MagicMock()
             mock_workflow.model_dump_json.return_value = '{"id": "123"}'
-            mock_gen.generate_psop_workflow.return_value = mock_workflow
+            mock_gen.generate_from_sop_text.return_value = mock_workflow
             mock_storage.save_psop.return_value = "123"
 
             MockPreFlow.model_validate.return_value = MagicMock()
@@ -477,25 +477,25 @@ class TestIntentEndpoints:
         with patch('orchestrate.server.frontend_support_server.agent_cards_semaphore', mock_sem):
             yield mock_sem
 
-    def test_generate_from_intent_success(self, client, mock_agent_lib):
+    def test_generate_from_intent_success(self, client, mock_agent_lib, monkeypatch):
         """Test generating PSOP from intent successfully"""
-        mock_card = MagicMock()
-        mock_card.model_dump.return_value = {"name": "agent1"}
-        mock_agent_lib.return_value = [mock_card]
+        mock_agent_lib.return_value = [AgentCard(name="agent1")]
+        saved = _RecordingHandler()
+        monkeypatch.setattr(SharedHandlers, "_save_handle", saved)
 
-        with patch('orchestrate.server.frontend_support_server.IntentPsopGenerator') as MockGen:
+        with patch('orchestrate.server.frontend_support_server.PsopGenerator') as MockGen:
             mock_gen = MockGen.return_value
-            mock_psop = MagicMock()
-            mock_psop.model_dump.return_value = {"id": "123", "name": "generated"}
-            mock_gen.generate_psop_from_intent.return_value = mock_psop
+            mock_psop = PSOP(id="123", name="generated", steps=[{"name": "Analyze", "subtasks": []}])
+            mock_gen.generate_from_intent.return_value = mock_psop
 
-            response = client.post(f'{BASE}/generate-from-intent', json={
-                "user_intent": "Create a workflow for me"
+            response = client.post(f'{BASE}/generate-psop', json={
+                "source": "intent", "input": "Create a workflow for me"
             })
 
             assert response.status_code == 200
             data = response.json()
             assert data['status'] == 'success'
+            assert saved.saved == ["123"]
 
     def test_generate_from_intent_missing_intent(self, client):
         """Test missing user_intent field"""
@@ -612,10 +612,10 @@ class TestGenerateFromIntentCatalogGate:
         monkeypatch.setattr(SharedHandlers, "_save_handle", save_handler)
         with patch("orchestrate.server.frontend_support_server.get_agent_cards",
                    new_callable=AsyncMock) as mock_cards, \
-             patch("orchestrate.server.frontend_support_server.IntentPsopGenerator") as mock_gen_class:
+             patch("orchestrate.server.frontend_support_server.PsopGenerator") as mock_gen_class:
             mock_cards.return_value = [AgentCard()]
             mock_gen = MagicMock()
-            mock_gen.generate_psop_from_intent.return_value = generated_psop
+            mock_gen.generate_from_intent.return_value = generated_psop
             mock_gen_class.return_value = mock_gen
             return client.post(
                 f"{BASE}/generate-from-intent", json={"user_intent": "optimize energy"})
@@ -652,16 +652,13 @@ class TestGenerateFromIntentCatalogGate:
         assert resp.json()["data"]["id"] == "wf-explore"
         assert recording.saved == ["wf-explore"]
 
-    def test_generic_auto_save_failure_still_returns_result(self, client, monkeypatch, tmp_path):
-        """Plain storage failures keep the existing non-fatal behavior:
-        the gate passes (approved catalog) and the storage handler itself
-        fails with a generic error."""
+    def test_generic_auto_save_failure_is_reported(self, client, monkeypatch, tmp_path):
         monkeypatch.setattr(
             "orchestrate.core.catalog_gate.configured_catalog_path",
             lambda: _gate_catalog(tmp_path))
         resp = self._post(client, monkeypatch, _gate_role_psop(), _ExplodingHandler())
-        assert resp.status_code == 200
-        assert resp.json()["data"]["id"] == "wf-explore"
+        assert resp.status_code == 500
+        assert "storage down" in resp.json()["message"]
 
 
 # ===========================================================================
@@ -1292,6 +1289,10 @@ class TestPreflowGenerationErrorPaths:
 
     _PREFLOW = {"name": "p1", "description": "d", "steps_md": "# md"}
 
+    @pytest.fixture(autouse=True)
+    def configure_registry(self, mock_agent_lib):
+        mock_agent_lib.return_value = [AgentCard(name="a")]
+
     def _generated_psop(self):
         return PSOP.model_validate({
             "id": "wf-generated", "name": "Generated",
@@ -1309,7 +1310,7 @@ class TestPreflowGenerationErrorPaths:
         monkeypatch.setattr(fss.solution_package_manager, "link_workflow", _broken_link)
         monkeypatch.setattr(SharedHandlers, "_save_handle", _RecordingHandler())
         with patch("orchestrate.server.frontend_support_server.PsopGenerator") as mock_gen_class:
-            mock_gen_class.return_value.generate_psop_workflow.return_value = self._generated_psop()
+            mock_gen_class.return_value.generate_from_sop_text.return_value = self._generated_psop()
             response = client.post(f"{BASE}/generate-from-preflow", json={
                 "preflow": self._PREFLOW})
         assert response.status_code == 200
@@ -1326,7 +1327,7 @@ class TestPreflowGenerationErrorPaths:
 
     def test_unmatched_agent_tasks_map_to_422(self, client):
         with patch("orchestrate.server.frontend_support_server.PsopGenerator") as mock_gen_class:
-            mock_gen_class.return_value.generate_psop_workflow.side_effect = WorkflowGeneratorError(
+            mock_gen_class.return_value.generate_from_sop_text.side_effect = WorkflowGeneratorError(
                 "no registered agent can run step step1")
             response = client.post(f"{BASE}/generate-from-preflow", json={
                 "preflow": self._PREFLOW})
@@ -1336,7 +1337,7 @@ class TestPreflowGenerationErrorPaths:
     def test_save_storage_failure_maps_to_503(self, client, monkeypatch):
         monkeypatch.setattr(SharedHandlers, "_save_handle", _ExplodingStorageHandler())
         with patch("orchestrate.server.frontend_support_server.PsopGenerator") as mock_gen_class:
-            mock_gen_class.return_value.generate_psop_workflow.return_value = self._generated_psop()
+            mock_gen_class.return_value.generate_from_sop_text.return_value = self._generated_psop()
             response = client.post(f"{BASE}/generate-from-preflow", json={
                 "preflow": self._PREFLOW})
         assert response.status_code == 503
@@ -1344,7 +1345,7 @@ class TestPreflowGenerationErrorPaths:
 
     def test_unexpected_failure_maps_to_500(self, client):
         with patch("orchestrate.server.frontend_support_server.PsopGenerator") as mock_gen_class:
-            mock_gen_class.return_value.generate_psop_workflow.side_effect = RuntimeError(
+            mock_gen_class.return_value.generate_from_sop_text.side_effect = RuntimeError(
                 "generator crashed")
             response = client.post(f"{BASE}/generate-from-preflow", json={
                 "preflow": self._PREFLOW})
@@ -1391,8 +1392,8 @@ class TestIntentGenerationErrorPaths:
 
         monkeypatch.setattr(SharedHandlers, "_save_handle", _RejectingHandler())
         mock_agent_lib.return_value = [AgentCard()]
-        with patch("orchestrate.server.frontend_support_server.IntentPsopGenerator") as mock_gen_class:
-            mock_gen_class.return_value.generate_psop_from_intent.return_value = _gate_role_psop()
+        with patch("orchestrate.server.frontend_support_server.PsopGenerator") as mock_gen_class:
+            mock_gen_class.return_value.generate_from_intent.return_value = _gate_role_psop()
             response = client.post(f"{BASE}/generate-from-intent", json={
                 "user_intent": "optimize energy"})
         assert response.status_code == 422
@@ -1405,8 +1406,8 @@ class TestIntentGenerationErrorPaths:
         monkeypatch.setattr("orchestrate.core.role_generation.configured_catalog_path",
                             lambda: catalog_file)
         monkeypatch.setattr(SharedHandlers, "_save_handle", _ExplodingHandler())
-        with patch("orchestrate.server.frontend_support_server.IntentPsopGenerator") as mock_gen_class:
-            mock_gen_class.return_value.generate_psop_from_intent.return_value = _gate_role_psop()
+        with patch("orchestrate.server.frontend_support_server.PsopGenerator") as mock_gen_class:
+            mock_gen_class.return_value.generate_from_intent.return_value = _gate_role_psop()
             response = client.post(f"{BASE}/generate-from-intent", json={
                 "user_intent": "optimize energy", "binding": "role"})
         assert response.status_code == 500
@@ -1419,8 +1420,8 @@ class TestIntentGenerationErrorPaths:
         monkeypatch.setattr("orchestrate.core.role_generation.configured_catalog_path",
                             lambda: catalog_file)
         monkeypatch.setattr(SharedHandlers, "_save_handle", _ExplodingStorageHandler())
-        with patch("orchestrate.server.frontend_support_server.IntentPsopGenerator") as mock_gen_class:
-            mock_gen_class.return_value.generate_psop_from_intent.return_value = _gate_role_psop()
+        with patch("orchestrate.server.frontend_support_server.PsopGenerator") as mock_gen_class:
+            mock_gen_class.return_value.generate_from_intent.return_value = _gate_role_psop()
             response = client.post(f"{BASE}/generate-from-intent", json={
                 "user_intent": "optimize energy", "binding": "role"})
         assert response.status_code == 503
@@ -1435,8 +1436,8 @@ class TestIntentGenerationErrorPaths:
 
     def test_unmatched_agent_tasks_map_to_422(self, client, mock_agent_lib):
         mock_agent_lib.return_value = [AgentCard()]
-        with patch("orchestrate.server.frontend_support_server.IntentPsopGenerator") as mock_gen_class:
-            mock_gen_class.return_value.generate_psop_from_intent.side_effect = WorkflowGeneratorError(
+        with patch("orchestrate.server.frontend_support_server.PsopGenerator") as mock_gen_class:
+            mock_gen_class.return_value.generate_from_intent.side_effect = WorkflowGeneratorError(
                 "no agent matches requested skills")
             response = client.post(f"{BASE}/generate-from-intent", json={
                 "user_intent": "optimize energy"})

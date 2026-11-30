@@ -46,20 +46,18 @@ sequenceDiagram
         Note over User, Reg: 2. 工作流创建（三种方式）
         alt 2a. PDF 导入
             User->>FE: 上传 PDF
-            FE->>+BE: POST /rest/v1/orchestrate/parse-pdf
-            BE->>LLM: 解析章节与任务
-            LLM-->>BE: 结构化 PreFlow
-            BE-->>-FE: PreFlow JSON
-            FE->>BE: POST /rest/v1/orchestrate/generate-from-preflow
-            BE->>LLM: 从 PreFlow 生成 PSOP
-            LLM-->>BE: PSOP 工作流
-            BE-->>FE: PSOP JSON
+            FE->>+BE: POST /rest/v1/orchestrate/generate-psop (spg_pdf)
+            BE->>LLM: 解析 Interaction Flow 为 PreFlow
+            LLM-->>BE: PreFlow
+            BE->>LLM: 使用共享规划器生成 PSOP
+            LLM-->>BE: 工作流草稿与能力引用
+            BE-->>-FE: 已校验并保存的 PSOP
         else 2b. 拖拽编排
             User->>FE: 拖拽 Agent、连接节点、配置条件
             FE->>FE: 构建工作流图（React Flow）
         else 2c. 自然语言意图
             User->>FE: 输入意图文本
-            FE->>+BE: POST /rest/v1/orchestrate/generate-from-intent
+            FE->>+BE: POST /rest/v1/orchestrate/generate-psop (intent)
             BE->>Reg: 获取 AgentCard 列表
             Reg-->>BE: AgentCard[]
             BE->>LLM: 从意图生成 PSOP
@@ -250,9 +248,10 @@ file 使用 WorkflowStorage 与原子 JSON 写入；SQL 保存 PSOP 与执行记
 | GET | `/workflows/{id}` | 获取单个 PSOP |
 | POST | `/workflows` | 创建/更新 PSOP |
 | DELETE | `/workflows/{id}` | 删除 PSOP |
-| POST | `/parse-pdf` | 上传 SolutionPackage PDF 解析 |
+| POST | `/generate-psop` | 工作台统一生成入口。PDF 使用 multipart `source=spg_pdf` 和 `file`；意图和 PreFlow 使用 JSON `source=intent` 或 `source=preflow` 和 `input`。两种请求均支持 `binding`、`name`、`catalog_version`。 |
+| POST | `/parse-pdf` | 兼容旧调用的 PDF 解析接口 |
 | POST | `/generate-from-preflow` | PreFlow + AgentCards → PSOP |
-| POST | `/generate-from-intent` | 自然语言意图 → PSOP |
+| POST | `/generate-from-intent` | 兼容入口。自然语言意图 → PSOP |
 | POST | `/retrieve-by-intent` | 语义检索最佳匹配 PSOP |
 | POST | `/retrieve-topn-by-intent` | TopN 语义检索 |
 | GET | `/agent-cards` | 列出所有注册的 Agent |
@@ -276,7 +275,7 @@ file 使用 WorkflowStorage 与原子 JSON 写入；SQL 保存 PSOP 与执行记
 
 | 方法 | 路径 | 功能 |
 |------|------|------|
-| POST | `/orchestrate/sop` | SOP 编排（JSON 文本或文件上传） |
+| POST | `/orchestrate/sop` | SOP 编排（JSON 文本或文件上传），返回一份 PSOP |
 | POST | `/orchestrate/intent` | 意图编排 |
 | POST | `/orchestrate/search` | 按意图搜索工作流 |
 | POST | `/orchestrate/execute` | 自动编排 + 执行 SSE |

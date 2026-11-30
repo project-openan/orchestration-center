@@ -23,7 +23,7 @@ import {
     ChevronRight, Sparkles, ChevronLeft, Code2, Trash2, Download, Eye, ArrowLeft, TriangleAlert,
     FlaskConical, FileJson, Network
 } from 'lucide-react';
-import { getRoleCatalog, getAgentCards, getWorkflow, getWorkflowById, getWorkflowBpmn, handlePlan, parsePdf, generateWorkflowFromIntent, delWorkflowById, getTemplates, importTemplate } from "@/service/api.js";
+import { getWorkflow, getWorkflowById, getWorkflowBpmn, generateSpgFromPdf, generateWorkflowFromIntent, delWorkflowById, getTemplates, importTemplate } from "@/service/api.js";
 import { transformWorkflowToReactFlow } from "./workflow/utils/index.jsx";
 import UnifiedWorkflow from "../orchestration_center/workflow/index.jsx";
 import SolutionPackages from "./packages/index.jsx";
@@ -212,69 +212,18 @@ const OrchestrationCenter = ({ isDark, mode }) => {
 
     const handleFileChange = async (event) => {
         const file = event.target.files[0];
-
-        if (!file) return;
-        if (file.type !== "application/pdf") {
-            event.target.value = ''; // Clear selection
-            return;
-        }
-
-        const formData = new FormData();
-        // Attention: Corresponding to backend request. files ['file ']
-        formData.append('file', file);
-
-        setLoading(true);
-        setLoadingStatus(LOADING_STAGES.PARSING); // Phase 1
-        try {
-            setGenerationError(null);
-            const catalog = generationBinding === 'role' ? await getRoleCatalog() : null;
-            const contentData = await parsePdf(file);
-            const agentCards = generationBinding === 'instance' ? await getAgentCards() : null;
-            setLoadingStatus(LOADING_STAGES.PLANNING);
-            const agentCardsList = agentCards?.data || agentCards || [];
-            const finalPlan = await handlePlan(contentData, generationBinding === 'instance' ? agentCardsList : undefined, {
-                binding: generationBinding, ...(catalog ? { catalog_version: catalog.catalog_version } : {}),
-            });
-
-            setLoadingStatus(LOADING_STAGES.FINALIZING);
-            const design = finalPlan?.data || finalPlan;
-            setCurrentWf({ id: design.id, name: design.name, rawText: design });
-            setSelectedId(design.id);
-            setSavedWorkflowId(null);
-            const { nodes: n, edges: e } = transformWorkflowToReactFlow(design);
-            setNodes(n);
-            setEdges(e);
-            setActiveView('detail');
-        } catch (error) {
-            setGenerationError(generationErrorMessage(error));
-        } finally {
-            setLoading(false);
-            setLoadingStatus(LOADING_STAGES.IDLE);
-            event.target.value = '';
-        }
+        event.target.value = '';
+        await handleImportPdfFromPackage(file);
     };
 
     const handleImportPdfFromPackage = async (file) => {
-        if (!file || file.type !== "application/pdf") return;
-
-        const formData = new FormData();
-        formData.append('file', file);
+        if (!file || !file.name.toLowerCase().endsWith('.pdf')) return;
 
         setLoading(true);
-        setLoadingStatus(LOADING_STAGES.PARSING);
+        setLoadingStatus(LOADING_STAGES.PLANNING);
         try {
             setGenerationError(null);
-            const catalog = generationBinding === 'role' ? await getRoleCatalog() : null;
-            const contentData = await parsePdf(file);
-            const agentCards = generationBinding === 'instance' ? await getAgentCards() : null;
-            setLoadingStatus(LOADING_STAGES.PLANNING);
-            const agentCardsList = agentCards?.data || agentCards || [];
-            const finalPlan = await handlePlan(contentData, generationBinding === 'instance' ? agentCardsList : undefined, {
-                binding: generationBinding, ...(catalog ? { catalog_version: catalog.catalog_version } : {}),
-            });
-
-            setLoadingStatus(LOADING_STAGES.FINALIZING);
-            const design = finalPlan?.data || finalPlan;
+            const design = await generateSpgFromPdf(file, generationBinding);
             setCurrentWf({ id: design.id, name: design.name, rawText: design });
             setSelectedId(design.id);
             setSavedWorkflowId(null);
@@ -691,20 +640,28 @@ const OrchestrationCenter = ({ isDark, mode }) => {
 
             case 'packages':
                 return (
-                    <SolutionPackages
-                        onBack={() => setActiveView('welcome')}
-                        onImportPdf={handleImportPdfFromPackage}
-                        onViewWorkflow={(wfId) => {
-                            setOpenedFromPackage(true);
-                            setSelectedId(wfId);
-                            setBrowseMode('view');
-                            setActiveView('detail');
-                        }}
-                        loading={loading && loadingStatus !== LOADING_STAGES.IDLE}
-                        loadingStatus={loadingStatus}
-                        progress={progress}
-                        t={t}
-                    />
+                    <div className="flex h-full flex-col">
+                        <div className="px-6 pt-4">
+                            <GenerationMode value={generationBinding} onChange={setGenerationBinding} disabled={loading} />
+                            {generationError && <p role="alert" className="mt-2 text-sm text-rose-600">{generationError}</p>}
+                        </div>
+                        <div className="min-h-0 flex-1">
+                            <SolutionPackages
+                                onBack={() => setActiveView('welcome')}
+                                onImportPdf={handleImportPdfFromPackage}
+                                onViewWorkflow={(wfId) => {
+                                    setOpenedFromPackage(true);
+                                    setSelectedId(wfId);
+                                    setBrowseMode('view');
+                                    setActiveView('detail');
+                                }}
+                                loading={loading && loadingStatus !== LOADING_STAGES.IDLE}
+                                loadingStatus={loadingStatus}
+                                progress={progress}
+                                t={t}
+                            />
+                        </div>
+                    </div>
                 );
 
 case 'ai':

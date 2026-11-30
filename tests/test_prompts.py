@@ -18,103 +18,20 @@
 import pytest
 
 from orchestrate.core.prompts import (
-    get_preprocess_input_prompt,
-    get_choose_skill_prompt,
-    get_generate_psop_prompt,
     build_psop_generation_prompt,
     get_retrieve_psop_prompt
 )
 from orchestrate.core.retrieval import _detect_intent_lang
 
 
-class TestPreprocessInputPrompt:
-    def test_contains_markdown_content(self):
-        prompt = get_preprocess_input_prompt("# Step 1\nDo analysis")
-        assert "# Step 1" in prompt
-        assert "Do analysis" in prompt
-
-    def test_asks_for_task_list(self):
-        prompt = get_preprocess_input_prompt("test")
-        assert "JSON" in prompt
-
-    def test_handles_empty_input(self):
-        prompt = get_preprocess_input_prompt("")
-        assert isinstance(prompt, str)
-
-
-class TestChooseSkillPrompt:
-    def test_contains_actions_and_agents(self):
-        actions = '["action1", "action2"]'
-        agents = '[{"name": "Agent1", "skills": [{"name": "skill1"}]}]'
-        prompt = get_choose_skill_prompt(actions, agents)
-        assert "action1" in prompt
-        assert "Agent1" in prompt
-        assert "skill1" in prompt
-
-    def test_asks_for_dict_output(self):
-        prompt = get_choose_skill_prompt("[]", "[]")
-        assert "json" in prompt.lower()
-
-    def test_handles_empty_lists(self):
-        prompt = get_choose_skill_prompt("[]", "[]")
-        assert isinstance(prompt, str)
-
-
-class TestGeneratePsopPrompt:
-    def test_contains_all_inputs(self):
-        prompt = get_generate_psop_prompt(
-            "# Test SOP", ["task1", "task2"],
-            '{"type":"object"}'
-        )
-        assert "# Test SOP" in prompt
-        assert "task1" in prompt
-        assert "task2" in prompt
-        assert '"type":"object"' in prompt
-
-    def test_contains_psop_schema(self):
-        prompt = get_generate_psop_prompt("# SOP", [], '{"properties":{"steps":{}}}')
-        assert "steps" in prompt
-
-    def test_asks_for_json_output(self):
-        prompt = get_generate_psop_prompt("test", [], "{}")
-        assert "json" in prompt.lower()
-
-
-class TestPsopGenerationPrompt:
-    def test_contains_user_intent(self):
-        prompt = build_psop_generation_prompt(
-            "save energy on RAN",
-            '[{"name":"ES Agent"}]',
-            '{"type":"object"}',
-            input_heading="User Intent",
-            input_name="user intent",
-        )
-        assert "## User Intent\nsave energy on RAN" in prompt
-
-    def test_contains_agent_cards(self):
-        prompt = build_psop_generation_prompt(
-            "intent",
-            '[{"name":"Agent1","skills":[]}]',
-            "{}"
-        )
-        assert "Agent1" in prompt
-
-    def test_rag_default_shows_none(self):
-        prompt = build_psop_generation_prompt("intent", "[]", "{}")
-        assert "none" in prompt.lower()
-
-    def test_rag_parameter_passed_through(self):
-        prompt = build_psop_generation_prompt("intent", "[]", "{}", rag="custom kg")
-        assert "custom kg" in prompt
-
-    def test_contains_cross_layer_rules(self):
-        prompt = build_psop_generation_prompt("intent", "[]", "{}")
-        assert "layer" in prompt.lower()
-        assert "context_from" in prompt
-
-    def test_handle_special_characters(self):
-        prompt = build_psop_generation_prompt("test <>&\"' intent", "[]", "{}")
-        assert "test <>&\"' intent" in prompt
+def test_workflow_prompt_contains_input_capabilities_schema_and_rules():
+    prompt = build_psop_generation_prompt(
+        "save energy on RAN", '[{"name":"ES Agent"}]', '{"type":"object"}',
+        input_heading="User Intent", input_name="user intent", additional_rules="Use a skill token.",
+    )
+    for expected in ("## User Intent\nsave energy on RAN", "ES Agent", '"type":"object"',
+                     "context_from", "Use a skill token."):
+        assert expected in prompt
 
 
 class TestRetrievePsopPrompt:

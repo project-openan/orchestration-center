@@ -42,8 +42,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from google.protobuf.json_format import Parse, MessageToDict
 from loguru import logger
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette import status
+from starlette.datastructures import UploadFile as FormUploadFile
 from starlette.responses import Response
 
 from common.config import (
@@ -64,14 +65,14 @@ from orchestrate.agentcard_loader import _normalize_agent_dict
 from common.log.audit_logger import audit_logger, OperationObject, OperationName, LogLevel, OperationResult
 from common.util.config_util import get_conf
 from orchestrate.persistence import current_context
-from orchestrate.persistence.errors import StorageError
+from orchestrate.persistence.errors import RoleReferenceError, StorageError
 from orchestrate.server.storage_error_response import storage_http_exception
 from common.util.password_hash import FILE_HASH_PREFIX, hash_password
 from orchestrate.core.model.preflow import PreFlow
 from orchestrate.core.model.psop import PSOP
 from orchestrate.core.bpmn_converter import psop_to_bpmn, bpmn_content_disposition
 from orchestrate.core.persistence import WorkflowStorageError
-from orchestrate.server.external_api import router as external_router
+from orchestrate.server.external_api import generate_sop, router as external_router
 from orchestrate.server.account_api import router as account_router
 from orchestrate.runtime.instance_projection import bind_resolution_identity
 from orchestrate.server.role_execution_api import resolution_request_from_query
@@ -79,17 +80,13 @@ from orchestrate.server.role_execution_api import router as role_execution_route
 from orchestrate.server.account_auth import AccountLogin, authenticate_account, verify_access_password
 from orchestrate.server.sandbox_api import sandbox_router, sandbox_service
 from orchestrate.core.psop_generator import PsopGenerator, WorkflowGeneratorError
-from orchestrate.core.intent_psop_generator import IntentPsopGenerator
-from orchestrate.persistence.errors import RoleReferenceError
-from orchestrate.core.role_generation import (
-    GenerationOptions, RoleGenerationError, RoleGenerationServiceError, load_generation_context,
-)
-from orchestrate.server.generation_support import (
-    generation_http_exception, prepare_generation, role_arguments, validate_before_save,
-)
 from orchestrate.core.workflow_search_result import WorkflowSearchResult
 from orchestrate.server.middleware import ConnectionLimitMiddleware, TimeoutMiddleware, RateLimiter, LoginRateLimiter
 from orchestrate.core.shared_handlers import SharedHandlers
+from orchestrate.core.role_generation import GenerationOptions, RoleGenerationError, RoleGenerationServiceError, load_generation_context
+from orchestrate.server.generation_support import (
+    generate_text_workflow, generation_http_exception, prepare_generation,
+)
 from orchestrate.solution_package.parse_flow import SolutionPackageParser
 from orchestrate.solution_package.manager import SolutionPackageManager
 from orchestrate.server.auth import (
@@ -797,7 +794,7 @@ async def delete_solution_package(
 
 plan_semaphore = anyio.Semaphore(int(config.get(FLOW_CTL_PARALLEL_PLAN, 10)))
 
-@router.post("/generate-from-preflow")
+@router.post("/generate-from-preflow", deprecated=True)
 async def generate_from_preflow(
     request: PlanRequest,
     _: Any = Depends(RateLimiter(config, "generate_from_preflow"))
@@ -807,23 +804,16 @@ async def generate_from_preflow(
         plan_semaphore.acquire_nowait()
         acquired = True
         preflow_name = request.preflow.get("name", "unknown")
-        preflow_steps_md = request.preflow.get("steps_md", "")
-        context = await anyio.to_thread.run_sync(partial(prepare_generation, request, "internal_preflow"))
-        cards = ([] if context is not None
-                 else [Parse(json.dumps(card), AgentCard()) for card in request.agent_cards])
-        logger.info(f"Generating PSOP from PreFlow: {preflow_name}, agents={len(cards)}")
-        logger.info(f"PreFlow steps_md ({len(preflow_steps_md)} chars):\n{preflow_steps_md}")
+        context = await anyio.to_thread.run_sync(prepare_generation, request, "internal_preflow")
+        cards = []
+        if context is None:
+            cards = ([Parse(json.dumps(card), AgentCard()) for card in request.agent_cards]
+                     if request.agent_cards else await get_agent_cards())
 
-        generator = PsopGenerator()
-        # 串行多次同步 LLM 调用(分钟级),卸载到线程避免阻塞事件循环
-        workflow = await anyio.to_thread.run_sync(
-            partial(generator.generate_psop_workflow,
-                    PreFlow.model_validate(request.preflow), cards, **role_arguments(context)),
-            abandon_on_cancel=False,
+        workflow = await generate_text_workflow(
+            partial(PsopGenerator().generate_from_sop_text, PreFlow.model_validate(request.preflow)),
+            cards=cards, context=context, source="solution_package",
         )
-        workflow.source = "solution_package"
-        await anyio.to_thread.run_sync(validate_before_save, workflow, context)
-        SharedHandlers.save_psop().handle(workflow)
         logger.info(f"PSOP generated: id={workflow.id}, steps={len(workflow.steps)}")
         # 回链:方案包 → 本次生成的工作流,方案包列表页据此展示 Workflow 入口
         try:
@@ -880,7 +870,7 @@ async def get_role_catalog(
 
 generate_semaphore = anyio.Semaphore(int(config.get(FLOW_CTL_PARALLEL_GENERATE_PSOP, 10)))
 
-@router.post("/generate-from-intent")
+@router.post("/generate-from-intent", deprecated=True)
 async def generate_from_intent(
     request: IntentRequest,
     _: Any = Depends(RateLimiter(config, "generate_from_intent"))
@@ -891,55 +881,21 @@ async def generate_from_intent(
         acquired = True
         logger.info("Generating PSOP from intent (length={})", len(request.user_intent))
 
-        context = await anyio.to_thread.run_sync(partial(prepare_generation, request, "internal_intent"))
-        if context is not None:
-            agent_cards = []
-        else:
-            agent_cards_raw = [MessageToDict(card, preserving_proto_field_name=False)
-                               for card in await get_agent_cards()]
-            if not agent_cards_raw:
-                raise HTTPException(status_code=404, detail="No available AgentCards found")
-            agent_cards = [Parse(json.dumps(agent), AgentCard()) for agent in agent_cards_raw]
-
-        generator = IntentPsopGenerator()
-        # 同步 LLM 调用(分钟级),卸载到线程避免阻塞事件循环
-        psop = await anyio.to_thread.run_sync(
-            partial(
-                generator.generate_psop_from_intent,
-                user_intent=request.user_intent,
-                agent_cards=agent_cards,
-                workflow_name=request.workflow_name,
-                **role_arguments(context),
-            ),
-            abandon_on_cancel=False,
+        context = await anyio.to_thread.run_sync(prepare_generation, request, "internal_intent")
+        cards = [] if context else await get_agent_cards()
+        if context is None and not cards:
+            raise HTTPException(status_code=404, detail="No available AgentCards found")
+        psop = await generate_text_workflow(
+            partial(PsopGenerator().generate_from_intent, request.user_intent, workflow_name=request.workflow_name),
+            cards=cards, context=context, source="ai_intent",
         )
-        psop.source = "ai_intent"
-        logger.info(f"PSOP generated from intent: id={psop.id}, steps={len(psop.steps)}")
-
-        if context is not None:
-            await anyio.to_thread.run_sync(validate_before_save, psop, context)
-
-        try:
-            SharedHandlers.save_psop().handle(psop)
-            logger.info(f"PSOP auto-saved: {psop.id}")
-            audit_logger.audit({
-                'object_name': OperationObject.PSOP,
-                'operation_name': OperationName.SAVE_PSOP,
-                'level': LogLevel.MINOR,
-                'result': OperationResult.SUCCESS,
-                'details': {"id": psop.id, "name": psop.name, "steps_count": len(psop.steps)},
-            })
-        except (RoleGenerationError, RoleGenerationServiceError) as save_error:
-            raise generation_http_exception(save_error) from save_error
-        except RoleReferenceError as save_error:
-            message = str(save_error)
-            code = message.split(":", 1)[0].strip() if message[:1].isupper() else "ROLE_REFERENCE_INVALID"
-            raise HTTPException(status_code=422, detail={"code": code, "message": message}) from save_error
-        except Exception as save_error:
-            if context is not None:
-                raise
-            logger.warning(f"Auto-save failed (non-fatal): {save_error}")
-
+        audit_logger.audit({
+            'object_name': OperationObject.PSOP,
+            'operation_name': OperationName.SAVE_PSOP,
+            'level': LogLevel.MINOR,
+            'result': OperationResult.SUCCESS,
+            'details': {"id": psop.id, "name": psop.name, "steps_count": len(psop.steps)},
+        })
         return ok(data=psop.model_dump())
     except anyio.WouldBlock:
         raise HTTPException(status_code=503, detail="Server is busy")
@@ -952,6 +908,10 @@ async def generate_from_intent(
         # registered agent skill.
         logger.warning(f"Intent generation cannot match agents: {e}")
         raise HTTPException(status_code=422, detail=str(e))
+    except RoleReferenceError as e:
+        message = str(e)
+        code = message.split(":", 1)[0].strip() if message[:1].isupper() else "ROLE_REFERENCE_INVALID"
+        raise HTTPException(status_code=422, detail={"code": code, "message": message}) from e
     except StorageError as e:
         raise storage_http_exception(e) from e
     except Exception as e:
@@ -960,6 +920,48 @@ async def generate_from_intent(
     finally:
         if acquired:
             generate_semaphore.release()
+
+
+@router.post("/generate-psop")
+async def generate_psop(request: Request, _: Any = Depends(RateLimiter(config, "generate_from_intent"))):
+    """Generate a PSOP from a PDF upload or a JSON intent/PreFlow."""
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type == "multipart/form-data":
+        async with request.form() as form:
+            file = form.get("file")
+            if form.get("source") != "spg_pdf" or not isinstance(file, FormUploadFile):
+                raise HTTPException(status_code=422, detail="Expected an SPG PDF upload")
+            if not (file.filename or "").lower().endswith(".pdf"):
+                raise HTTPException(status_code=400, detail="SPG upload must be a PDF")
+            name = form.get("name")
+            if name is not None and not isinstance(name, str):
+                raise HTTPException(status_code=422, detail="Workflow name must be text")
+            result = await generate_sop(
+                request, file=file, binding=form.get("binding"), catalog_version=form.get("catalog_version"),
+                name=name, store_package=True,
+            )
+            return ok(data=result["data"], message=result["message"])
+    if content_type != "application/json":
+        raise HTTPException(status_code=415, detail="Expected JSON or multipart form data")
+    try:
+        payload = await request.json()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from error
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Expected a generation request object")
+    options = {key: payload[key] for key in ("binding", "catalog_version") if key in payload}
+    try:
+        if payload.get("source") == "intent":
+            intent = IntentRequest(user_intent=payload.get("input"), workflow_name=payload.get("name"), **options)
+            return await generate_from_intent(intent)
+        if payload.get("source") == "preflow":
+            preflow = PreFlow.model_validate(payload.get("input"))
+            if payload.get("name") is not None:
+                preflow = PreFlow.model_validate({**preflow.model_dump(), "name": payload["name"]})
+            return await generate_from_preflow(PlanRequest(preflow=preflow.model_dump(), **options))
+    except ValidationError as error:
+        raise HTTPException(status_code=422, detail="Invalid PSOP generation request") from error
+    raise HTTPException(status_code=422, detail="Expected intent or preflow as the generation source")
 
 retrieve_semaphore = anyio.Semaphore(int(config.get(FLOW_CTL_PARALLEL_RETRIEVE_PSOP, 10)))
 
@@ -1439,6 +1441,8 @@ async def get_execution_record(execution_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 # ──── Register routers ────
+# The browser session and public credentials use different auth policies.
+# Both URLs dispatch to the same SOP handler.
 app.include_router(router)
 app.include_router(external_router)
 app.include_router(observation_router)

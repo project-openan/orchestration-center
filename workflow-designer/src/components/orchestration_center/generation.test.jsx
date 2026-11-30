@@ -6,7 +6,7 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import OrchestrationCenter from './index.jsx';
-import { generateWorkflowFromIntent, getAgentCards, handlePlan, parsePdf, getRoleCatalog } from '@/service/api.js';
+import { generateWorkflowFromIntent, getAgentCards, generateSpgFromPdf } from '@/service/api.js';
 
 const state = vi.hoisted(() => ({ packages: null, t: key => key }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: state.t }) }));
@@ -69,21 +69,26 @@ it('shows structured errors without silently falling back and permits explicit i
     expect(generateWorkflowFromIntent).toHaveBeenLastCalledWith('Analyze', undefined, { binding: 'instance' });
 });
 
-it('generates from PDF/PreFlow without loading AgentCards in role mode', async () => {
-    getRoleCatalog.mockResolvedValueOnce({ catalog_version: 'v1', roles: [] });
-    parsePdf.mockResolvedValueOnce({ name: 'PreFlow', steps_md: 'Analyze' });
-    handlePlan.mockResolvedValueOnce({ id: 'wf', name: 'Role', catalog_version: 'v1', steps: [] });
+it('submits a PDF in role mode with one request and leaves capability loading to the backend', async () => {
+    const file = new File(['pdf'], 'demo.pdf', { type: 'application/pdf' });
+    generateSpgFromPdf.mockResolvedValueOnce({ id: 'wf', name: 'SPG', steps: [] });
     await click('orchestration.method_import');
-    await act(async () => state.packages.onImportPdf(new File(['pdf'], 'demo.pdf', { type: 'application/pdf' })));
+    await act(async () => {
+        const select = container.querySelector('select');
+        select.value = 'role';
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => state.packages.onImportPdf(file));
     expect(getAgentCards).not.toHaveBeenCalled();
-    expect(handlePlan).toHaveBeenCalledWith({ name: 'PreFlow', steps_md: 'Analyze' }, undefined, { binding: 'role', catalog_version: 'v1' });
+    expect(generateSpgFromPdf).toHaveBeenCalledExactlyOnceWith(file, 'role');
 });
 
-it('rejects unavailable catalogs before starting PDF parsing', async () => {
-    getRoleCatalog.mockRejectedValueOnce({ response: { data: { detail: { code: 'CATALOG_VERSION_UNAVAILABLE', message: 'Unavailable' } } } });
+it('shows catalog errors returned by the unified PDF endpoint', async () => {
+    generateSpgFromPdf.mockRejectedValueOnce({
+        response: { data: { message: { code: 'CATALOG_VERSION_UNAVAILABLE', message: 'Unavailable' } } },
+    });
     await click('orchestration.method_import');
     await act(async () => state.packages.onImportPdf(new File(['pdf'], 'demo.pdf', { type: 'application/pdf' })));
-    expect(parsePdf).not.toHaveBeenCalled();
-    expect(handlePlan).not.toHaveBeenCalled();
+    expect(generateSpgFromPdf).toHaveBeenCalledTimes(1);
     expect(container.querySelector('[role="alert"]').textContent).toContain('CATALOG_VERSION_UNAVAILABLE');
 });
