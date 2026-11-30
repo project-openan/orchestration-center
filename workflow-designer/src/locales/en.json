@@ -37,6 +37,7 @@
   "execution": {
     "title": "Execution Center",
     "execute": "Execute",
+    "executing": "Executing...",
     "history": "Execution History",
     "status": "Status",
     "running": "Running",

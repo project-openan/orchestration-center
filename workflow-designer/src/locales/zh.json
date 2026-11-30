@@ -37,6 +37,7 @@
   "execution": {
     "title": "工作流执行",
     "execute": "开始执行",
+    "executing": "执行中…",
     "history": "执行记录",
     "status": "状态",
     "running": "执行中",
