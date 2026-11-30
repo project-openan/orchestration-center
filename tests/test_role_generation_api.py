@@ -70,14 +70,16 @@ def test_unified_entrypoint_plans_and_saves_each_combination(environment, monkey
     if source == "spg_pdf":
         parse = Mock(return_value="Analyze")
         monkeypatch.setattr(external_api, "parse_spg_chapter", parse)
+        monkeypatch.setattr("orchestrate.solution_package.parse_flow.get_llm_instance", lambda: model)
         monkeypatch.setattr(external_api.SolutionPackageParser, "extract_all_chapters",
                             lambda *_: {"5. Interaction Flow": "Analyze"})
         package = Mock()
         monkeypatch.setattr(external_api, "SolutionPackageManager", Mock(return_value=package))
         response = client.post(url, data={"source": source, "binding": binding},
                                files={"file": ("flow.pdf", b"%PDF-1.4", "application/pdf")})
+        assert response.status_code == 200, response.text
         parse.assert_called_once()
-        package.link_workflow.assert_called_once()
+        package.link_workflow.assert_called_once_with("flow.pdf", response.json()["data"]["id"], binding)
     else:
         response = client.post(url, json={"source": source, "binding": binding, "input": "Analyze"})
 
