@@ -306,6 +306,7 @@ def test_reimport_during_generation_cannot_attach_old_workflow(documents):
     assert "workflow_id" not in manager.retrieve_by_filename("sample.pdf")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows transient file-lock scenario")
 def test_atomic_write_retries_when_windows_temporarily_locks_the_target(tmp_path, monkeypatch):
     """Windows refuses os.replace onto a file an external handle (AV/indexer) holds
     open; the atomic write must retry the transient denial instead of failing the
@@ -424,6 +425,8 @@ def test_list_sees_uncommitted_saves_from_the_same_transaction(documents):
 
 
 def test_unreadable_stored_document_is_reported_as_corrupt(documents):
+    if not hasattr(documents, "root"):
+        pytest.skip("Corruption paths are inspected on the file layout only")
     bad = documents.root / "runtime" / "notes" / "bad.json"
     bad.parent.mkdir(parents=True, exist_ok=True)
     bad.write_text("{not json", encoding="utf-8")

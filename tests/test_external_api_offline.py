@@ -820,22 +820,28 @@ class TestStorageErrorMapping:
         assert resp.json()["detail"] == "Storage backend unavailable"
 
     def test_execute_storage_outage_maps_to_503(self, client):
-        with patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as dispatch:
+        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards, \
+             patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as dispatch:
+            cards.return_value = []
             dispatch.side_effect = StorageUnavailableError("db down")
             resp = client.post("/api/v1/orchestrate/execute", json={"task": "do it"})
         assert resp.status_code == 503
         assert resp.json()["detail"] == "Storage backend unavailable"
 
     def test_execute_unexpected_failure_maps_to_500(self, client):
-        with patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as dispatch:
+        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards, \
+             patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as dispatch:
+            cards.return_value = []
             dispatch.side_effect = RuntimeError("boom")
             resp = client.post("/api/v1/orchestrate/execute", json={"task": "do it"})
         assert resp.status_code == 500
         assert "Workflow execution failed" in resp.json()["detail"]
 
     def test_execute_by_id_storage_outage_maps_to_503(self, client):
-        with patch("orchestrate.server.external_api.SharedHandlers") as mock_shared, \
+        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards, \
+             patch("orchestrate.server.external_api.SharedHandlers") as mock_shared, \
              patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as dispatch:
+            cards.return_value = []
             mock_retrieval = MagicMock()
             mock_retrieval.get_psop_by_id.return_value = MagicMock(name="Test WF")
             mock_shared.retrieval.return_value = mock_retrieval
@@ -845,8 +851,10 @@ class TestStorageErrorMapping:
         assert resp.json()["detail"] == "Storage backend unavailable"
 
     def test_execute_by_id_unexpected_failure_maps_to_500(self, client):
-        with patch("orchestrate.server.external_api.SharedHandlers") as mock_shared, \
+        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards, \
+             patch("orchestrate.server.external_api.SharedHandlers") as mock_shared, \
              patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as dispatch:
+            cards.return_value = []
             mock_retrieval = MagicMock()
             mock_retrieval.get_psop_by_id.return_value = MagicMock(name="Test WF")
             mock_shared.retrieval.return_value = mock_retrieval
@@ -867,7 +875,9 @@ class TestBusySlotRejection:
 
     def test_execute_by_id_503_when_slot_is_busy(self, client, monkeypatch):
         monkeypatch.setattr("orchestrate.server.external_api.execute_semaphore", anyio.Semaphore(0))
-        with patch("orchestrate.server.external_api.SharedHandlers") as mock_shared:
+        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards, \
+             patch("orchestrate.server.external_api.SharedHandlers") as mock_shared:
+            cards.return_value = []
             mock_retrieval = MagicMock()
             mock_retrieval.get_psop_by_id.return_value = MagicMock(name="Test WF")
             mock_shared.retrieval.return_value = mock_retrieval
