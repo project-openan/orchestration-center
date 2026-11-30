@@ -39,7 +39,7 @@ vi.mock('../orchestration_center/workflow/index.jsx', () => ({ default: () => nu
 vi.mock('./execution_statistics/index.jsx', () => ({ default: () => null }));
 
 import ExecutionCenter from './index.jsx';
-import { getWorkflow } from '@/service/api.js';
+import { getWorkflow, previewRoleExecution } from '@/service/api.js';
 
 let root;
 let container;
@@ -126,5 +126,36 @@ describe('execution center exact search', () => {
         // target agent is passed with the execute request.
         expect(capture.sources).toEqual(['/sse/wf-a']);
         expect(capture.startArgs[0]).toEqual(['wf-a', '', 'en', undefined]);
+    });
+
+    it('routes a role workflow through the preview chain instead of dispatching it', async () => {
+        getWorkflow.mockResolvedValue({
+            status: 'success',
+            data: [{ workflow_id: 'wf-role', name: 'role flow', tags: [], binding: 'role' }],
+        });
+        previewRoleExecution.mockResolvedValue({
+            psop_id: 'wf-role', psop_name: 'role flow', template_fingerprint: 'a'.repeat(64),
+            catalog_version: 'cat', config_version: 'cfg', policy_version: 'policy',
+            execution_scope: 't/city/b', caller_id: 'fixture',
+            units: [], issues: [], can_execute: true, resolution_fingerprint: 'b'.repeat(64),
+        });
+
+        await render();
+        await act(async () => buttonWithText('execution.search_exact').click());
+        await flush();
+        const nameInput = container.querySelector('input[placeholder="execution.search_by_name"]');
+        await typeInto(nameInput, 'role');
+        await act(async () => {
+            await new Promise(resolve => setTimeout(resolve, 400));
+        });
+
+        // One match is selected automatically, so the action is already enabled.
+        expect(buttonWithText('execution.execute').disabled).toBe(false);
+        await act(async () => buttonWithText('execution.execute').click());
+        await flush();
+
+        // Role workflows confirm their arrangement first; nothing is dispatched yet.
+        expect(previewRoleExecution).toHaveBeenCalledWith({ psop_id: 'wf-role' });
+        expect(capture.sources).toEqual([]);
     });
 });
