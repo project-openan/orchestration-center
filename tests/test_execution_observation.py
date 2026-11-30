@@ -580,3 +580,363 @@ async def test_real_python_runner_posts_parallel_runs(observation, tmp_path):
             await asyncio.to_thread(reporter.close)
             server.should_exit = True
             await asyncio.to_thread(thread.join, 5)
+
+
+# ===========================================================================
+# Ingest contract completion: transport, authentication, envelope/data
+# validation, and stream replay fallbacks that the happy-path tests skip.
+# ===========================================================================
+
+
+def _hex_digest(seed):
+    import hashlib
+    return hashlib.sha256(seed.encode()).hexdigest()
+
+
+def test_malformed_host_configuration_surfaces_as_unavailable(observation, monkeypatch):
+    client, _, version, _ = observation
+    # Valid JSON of the wrong shape trips the structural host check.
+    monkeypatch.setenv("OPENAN_EXECUTION_HOSTS", '["not-a-host-map"]')
+    run = str(uuid4())
+    response = post(client, start(run, version))
+    assert response.status_code == 503
+    assert response.json()["code"] == "OBSERVATION_UNAVAILABLE"
+
+
+def test_host_credentials_must_be_independent(observation, monkeypatch):
+    client, _, version, _ = observation
+    monkeypatch.setenv("OPENAN_EXECUTION_HOSTS", '{"urn:openan:host:a":'
+                       '{"token_env":"TEST_REPORTER_KEY","psop_ids":["*"]},'
+                       '"urn:openan:host:b":{"token_env":"TEST_REPORTER_KEY","psop_ids":["*"]}}')
+    run = str(uuid4())
+    response = post(client, start(run, version))
+    assert response.status_code == 503
+    assert response.json()["code"] == "OBSERVATION_UNAVAILABLE"
+
+
+def test_ambiguous_host_token_is_rejected(observation, monkeypatch):
+    client, _, version, _ = observation
+    monkeypatch.setenv("OPENAN_EXECUTION_HOSTS", '{"urn:openan:host:a":'
+                       '{"token_env":"TEST_REPORTER_KEY","psop_ids":["*"]},'
+                       '"urn:openan:host:b":{"token_env":"TEST_OTHER_REPORTER_KEY","psop_ids":["*"]}}')
+    monkeypatch.setenv("TEST_OTHER_REPORTER_KEY", TOKEN)
+    run = str(uuid4())
+    response = post(client, start(run, version))
+    assert response.status_code == 401
+    assert response.json()["code"] == "INVALID_HOST_CREDENTIAL"
+
+
+def test_reporter_without_reportable_identity_is_forbidden(observation, monkeypatch):
+    import common.util.config_util as config_util
+    from orchestrate.server import external_auth
+
+    client, _, version, _ = observation
+    monkeypatch.delenv("OPENAN_EXECUTION_HOSTS")
+
+    async def machine_reporter(request, _):
+        return MachineIdentity("reporter-without-user-contract")
+
+    monkeypatch.setattr(external_auth, "authenticate_external", machine_reporter)
+    monkeypatch.setattr(config_util, "get_conf", lambda: {"external.auth.mode": "bearer"})
+    run = str(uuid4())
+    response = post(client, start(run, version))
+    assert response.status_code == 403
+    assert response.json()["code"] == "INVALID_HOST_CREDENTIAL"
+
+
+def test_rate_limit_returns_429_problem(observation, monkeypatch):
+    client, _, version, _ = observation
+    monkeypatch.setenv("OPENAN_EXECUTION_BATCHES_PER_SECOND", "0")
+    run = str(uuid4())
+    response = post(client, start(run, version))
+    assert response.status_code == 429
+    body = response.json()
+    assert body["code"] == "RATE_LIMIT"
+    assert body["title"] == "Rate Limit"
+
+
+def test_plain_http_ingest_is_forbidden(monkeypatch):
+    app = FastAPI()
+    app.include_router(execution_observation_api.router)
+    with TestClient(app) as client:
+        response = client.post("/api/v1/execution-events", json=[], headers=BATCH)
+    assert response.status_code == 403
+    assert response.json()["code"] == "HTTPS_REQUIRED"
+
+
+def test_ingest_rejects_unsupported_media_type(observation):
+    client, _, version, _ = observation
+    run = str(uuid4())
+    response = client.post(
+        "/api/v1/execution-events",
+        json=[start(run, version)],
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "text/plain"},
+    )
+    assert response.status_code == 415
+    assert response.json()["code"] == "UNSUPPORTED_MEDIA_TYPE"
+
+
+def test_oversized_transport_payload_is_413(observation):
+    # The bundled server middleware caps bodies before the endpoint; on a bare
+    # router the ingest endpoint itself must enforce the 1 MB batch ceiling.
+    plain = FastAPI()
+    plain.include_router(execution_observation_api.router)
+    client = TestClient(plain, base_url="https://testserver")
+    blob = b'["' + b"x" * (1024 * 1024 + 64) + b'"]'
+    response = client.post("/api/v1/execution-events", content=blob, headers=BATCH)
+    assert response.status_code == 413
+    assert response.json()["code"] == "BATCH_TOO_LARGE"
+
+
+def test_batch_shape_contracts(observation):
+    client, _, version, _ = observation
+    empty = client.post("/api/v1/execution-events", content=b"[]", headers=BATCH)
+    assert empty.status_code == 400
+    assert empty.json()["code"] == "INVALID_BATCH"
+
+    run = str(uuid4())
+    flood = [event(run, 1, "execution.started",
+                   {"psop_id": "psop-a", "psop_revision": _hex_digest("flood")})] * 101
+    too_many = post(client, *flood)
+    assert too_many.status_code == 413
+    assert too_many.json()["code"] == "BATCH_TOO_LARGE"
+
+    other = str(uuid4())
+    opening = start(run, version)
+    intruder = event(other, 1, "execution.started",
+                     {"psop_id": "psop-a", "psop_revision": _hex_digest("intruder")})
+    mixed = post(client, opening, intruder)
+    assert mixed.status_code == 400
+    assert mixed.json()["code"] == "MIXED_EXECUTIONS"
+    assert mixed.json()["event_index"] == 1
+
+
+def test_malformed_json_and_numbers_are_rejected(observation):
+    client, _, _, _ = observation
+    duplicate_keys = client.post(
+        "/api/v1/execution-events",
+        content=b'{"specversion": "1.0", "specversion": "1.0"}',
+        headers=BATCH,
+    )
+    assert duplicate_keys.status_code == 400
+    assert duplicate_keys.json()["code"] == "INVALID_JSON"
+
+    non_finite = client.post("/api/v1/execution-events", content=b"NaN", headers=BATCH)
+    assert non_finite.status_code == 400
+    assert non_finite.json()["code"] == "INVALID_JSON"
+
+
+@pytest.mark.parametrize("payload,event_index,expected", [
+    (1, 0, "INVALID_EVENT"),
+    ("garbage", 0, "INVALID_EVENT_ENVELOPE"),
+])
+def test_envelope_rejects_non_dicts_and_bad_ids(observation, payload, event_index, expected):
+    client, _, version, _ = observation
+    if payload == 1:
+        response = post(client, payload)
+    else:
+        entry = start(str(uuid4()), version) | {"id": payload}
+        response = client.post(
+            "/api/v1/execution-events", json=entry,
+            headers=BATCH | {"Content-Type": "application/cloudevents+json"})
+    assert response.status_code == 422
+    body = response.json()
+    assert body["code"] == expected
+    assert body["event_index"] == event_index
+
+
+def test_envelope_contract_details(observation):
+    client, _, version, _ = observation
+    run = str(uuid4())
+
+    del_entry = start(run, version)
+    del_entry.pop("specversion")
+    no_spec = client.post(
+        "/api/v1/execution-events", json=del_entry,
+        headers=BATCH | {"Content-Type": "application/cloudevents+json"})
+    assert no_spec.status_code == 422
+    assert no_spec.json()["code"] == "INVALID_EVENT_ENVELOPE"
+
+    no_time = start(run, version)
+    no_time.pop("time")
+    assert post(client, no_time).json()["code"] == "INVALID_EVENT_TIME"
+
+    future = start(run, version) | {
+        "time": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()}
+    assert post(client, future).json()["code"] == "INVALID_EVENT_TIME"
+
+    bad_trace = start(run, version) | {"traceparent": "00-not-hex"}
+    assert post(client, bad_trace).json()["code"] == "INVALID_TRACE_CONTEXT"
+
+    orphan_state = start(run, version) | {"tracestate": "vendor=sample"}
+    assert post(client, orphan_state).json()["code"] == "INVALID_TRACE_CONTEXT"
+
+    unencodable = start(run, version) | {"data": {"psop_id": "psop-a",
+                                                  "psop_revision": _hex_digest("u"),
+                                                  "business_ref": "\ud800"}}
+    raw = json.dumps(unencodable).encode("utf-8")
+    unencodable_response = client.post(
+        "/api/v1/execution-events", content=raw,
+        headers=BATCH | {"Content-Type": "application/cloudevents+json"})
+    assert unencodable_response.json()["code"] == "INVALID_EVENT"
+
+    oversized = start(run, version) | {"data": {"psop_id": "psop-a",
+                                                "psop_revision": _hex_digest("big"),
+                                                "business_ref": "x" * 70000}}
+    oversized_response = post(client, oversized)
+    assert oversized_response.status_code == 413
+    assert oversized_response.json()["code"] == "EVENT_TOO_LARGE"
+
+
+@pytest.mark.parametrize("kind,data,seq,expected", [
+    ("execution.started", {"psop_revision": "nothex"}, 1, "INVALID_EXECUTION_START"),
+    ("task.started", {"step_ref": "s0", "task_ref": "s0/t0",
+                      "task_id": str(uuid4()), "attempt": 1}, 1, "INVALID_START_SEQUENCE"),
+    ("execution.gap.declared", {"reason_code": "bogus"}, 2, "INVALID_GAP_DECLARATION"),
+    ("execution.finished", {"outcome": "succeeded", "capture_status": "lost"}, 2,
+     "INVALID_CAPTURE_STATUS"),
+    ("step.started", {"step_ref": "s01"}, 2, "INVALID_STEP_REF"),
+    ("task.started", {"step_ref": "s0", "task_ref": "s0/x1",
+                      "task_id": str(uuid4()), "attempt": 1}, 2, "INVALID_TASK_IDENTITY"),
+    ("task.progressed", {"step_ref": "s0", "task_ref": "s0/t0", "task_id": str(uuid4()),
+                         "attempt": 1, "interaction": {"kind": "bogus", "phase": "resolved"}},
+     2, "INVALID_INTERACTION"),
+    ("step.finished", {"step_ref": "s0", "outcome": "weird"}, 2, "INVALID_OUTCOME"),
+])
+def test_payload_validation_codes(observation, kind, data, seq, expected):
+    client, _, _, _ = observation
+    run = str(uuid4())
+    response = post(client, event(run, seq, kind, data))
+    assert response.status_code == 422
+    body = response.json()
+    assert body["code"] == expected
+    assert body["event_index"] == 0
+
+
+def test_trace_header_mismatch_between_batch_and_header(observation):
+    client, _, version, _ = observation
+    run = str(uuid4())
+    trace = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    other_trace = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b8-01"
+    entry = start(run, version) | {"traceparent": trace}
+    response = client.post(
+        "/api/v1/execution-events",
+        json=entry,
+        headers=BATCH | {"Content-Type": "application/cloudevents+json",
+                         "traceparent": other_trace},
+    )
+    assert response.status_code == 422
+    assert response.json()["code"] == "TRACE_CONTEXT_MISMATCH"
+
+
+def test_merge_records_passes_legacy_records_through_when_disabled(monkeypatch):
+    monkeypatch.setattr(execution_observation_api, "enabled", lambda: False)
+    records = [{"execution_id": "legacy-1", "started_at": "2026-01-01"}]
+    assert execution_observation_api.merge_observed_records(records) is records
+
+
+def test_observed_reads_project_the_observation_store(monkeypatch):
+    observed = [{"execution_id": "run-1", "started_at": "2026-02-02"},
+                {"execution_id": "run-2", "started_at": "2026-03-03"}]
+    detail = {"execution_id": "run-1", "event_coverage": "complete"}
+    monkeypatch.setattr(execution_observation_api, "enabled", lambda: True)
+    monkeypatch.setattr(execution_observation_api, "observation_store",
+                        lambda: SimpleNamespace(list_runs=lambda: observed,
+                                                detail=lambda run_id: detail))
+    legacy = [{"execution_id": "run-1", "started_at": ""}, {"execution_id": "legacy-9", "started_at": "2026-01-01"}]
+    merged = execution_observation_api.merge_observed_records(legacy)
+    assert [record["execution_id"] for record in merged] == ["run-2", "run-1", "legacy-9"]
+    assert execution_observation_api.observed_detail("run-1") == detail
+
+
+def test_events_endpoint_404_when_observation_disabled(monkeypatch):
+    app = FastAPI()
+    app.include_router(execution_observation_api.router)
+    monkeypatch.setattr(execution_observation_api, "enabled", lambda: False)
+    with TestClient(app) as client:
+        response = client.get("/api/v1/executions/ghost/events")
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Execution not found"
+
+
+@pytest.mark.parametrize("last_event_id", ["garbage", "9" * 20])
+def test_stream_rejects_invalid_last_event_id(monkeypatch, last_event_id):
+    app = FastAPI()
+    app.include_router(execution_observation_api.router)
+    with TestClient(app) as client:
+        response = client.get(
+            "/rest/v1/orchestrate/executions/run-1/stream",
+            headers={"Last-Event-ID": last_event_id},
+        )
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid Last-Event-ID"
+
+
+def test_stream_404_when_observation_disabled(monkeypatch):
+    app = FastAPI()
+    app.include_router(execution_observation_api.router)
+    monkeypatch.setattr(execution_observation_api, "enabled", lambda: False)
+    with TestClient(app) as client:
+        response = client.get("/rest/v1/orchestrate/executions/run-1/stream")
+    assert response.status_code == 404
+
+
+def test_stream_404_for_unknown_run(monkeypatch):
+    from orchestrate.server import auth
+
+    app = FastAPI()
+    app.include_router(execution_observation_api.router)
+    monkeypatch.setattr(execution_observation_api, "enabled", lambda: True)
+    monkeypatch.setattr(execution_observation_api, "observation_store",
+                        lambda: SimpleNamespace(events=lambda *args, **kwargs: None))
+    monkeypatch.setattr(auth, "require_session_identity", lambda request: None)
+    with TestClient(app) as client:
+        response = client.get("/rest/v1/orchestrate/executions/ghost/stream")
+    assert response.status_code == 404
+
+
+class _DisappearingStore:
+    """Serves the existence probe, then loses the run between pages."""
+
+    def __init__(self, pages):
+        self.pages = pages
+
+    def events(self, run_id, after, limit, through=None, timeline=False):
+        if after == 0 and limit == 1:
+            return [{"cursor": "1", "event": {"type": "start"}}]
+        return self.pages.pop(0) if self.pages else None
+
+    def stream_close_state(self, run_id, cursor):
+        return None
+
+
+def _stream_client(monkeypatch, store, monotonic):
+    from orchestrate.server import auth
+
+    app = FastAPI()
+    app.include_router(execution_observation_api.router)
+    monkeypatch.setattr(execution_observation_api, "enabled", lambda: True)
+    monkeypatch.setattr(execution_observation_api, "observation_store", lambda: store)
+    monkeypatch.setattr(execution_observation_api, "time",
+                        SimpleNamespace(monotonic=monotonic))
+    monkeypatch.setattr(auth, "require_session_identity", lambda request: None)
+    return TestClient(app)
+
+
+def test_stream_ends_when_the_run_disappears(monkeypatch):
+    ticks = iter([0.0])
+    store = _DisappearingStore(pages=[None])
+    with _stream_client(monkeypatch, store, lambda: next(ticks, 0.0)) as client:
+        response = client.get("/rest/v1/orchestrate/executions/run-1/stream")
+    assert response.status_code == 200
+    assert response.text == ""
+
+
+def test_stream_emits_keepalive_on_idle_pages(monkeypatch):
+    ticks = iter([0.0, 16.0, 16.0])
+    store = _DisappearingStore(pages=[[], None])
+    with _stream_client(monkeypatch, store, lambda: next(ticks, 0.0)) as client:
+        response = client.get("/rest/v1/orchestrate/executions/run-1/stream")
+    assert response.status_code == 200
+    assert ": keepalive" in response.text
+    assert "id: " not in response.text

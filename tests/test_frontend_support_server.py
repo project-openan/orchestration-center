@@ -853,3 +853,975 @@ class TestExecuteRoleResolution:
         assert not record.catalog_version
         # Fail-closed: nothing reached transport.
         assert self.host_client.contents == []
+
+
+# ===========================================================================
+# Coverage round 2: auth edge cases, middleware guards, error mapping and
+# legacy aliases. Only external boundaries are mocked (session/user stores,
+# registry client, PDF parser, filesystem); everything else runs through the
+# real middleware stack of `app`.
+# ===========================================================================
+
+import asyncio
+import os
+import anyio
+from types import SimpleNamespace
+from fastapi import HTTPException
+from starlette.requests import Request as StarletteRequest
+from starlette.responses import Response as StarletteResponse
+
+import orchestrate.server.frontend_support_server as fss
+from orchestrate.server import auth
+from orchestrate.core.persistence import WorkflowStorageError
+from orchestrate.core.psop_generator import WorkflowGeneratorError
+from orchestrate.core.role_generation import RoleGenerationError
+from orchestrate.persistence.errors import StorageUnavailableError
+
+
+class _BusyParallelismBudget:
+    """An anyio parallelism budget with every slot taken.
+
+    The endpoints translate an exhausted parallelism budget into a 503
+    "Server is busy" response. anyio semaphores cannot be pre-filled from a
+    foreign event loop, so the budget is patched at the module seam the
+    endpoint itself owns (the same seam the existing semaphore mocks use).
+    """
+
+    def acquire_nowait(self):
+        raise anyio.WouldBlock
+
+
+class _ExplodingStorageHandler:
+    """Save/delete handler that fails like an unreachable storage backend."""
+
+    def handle(self, psop):
+        raise StorageUnavailableError("storage down")
+
+
+def _bare_request(method="POST", path="/"):
+    """Minimal starlette Request for direct endpoint-function invocation.
+
+    Used only where auth_middleware's 503-on-auth-disabled answer makes the
+    endpoint branch unreachable through the ASGI stack.
+    """
+    return StarletteRequest({
+        "type": "http",
+        "http_version": "1.1",
+        "method": method,
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "scheme": "http",
+        "query_string": b"",
+        "headers": [(b"host", b"testserver")],
+        "client": ("testclient", 123),
+    })
+
+
+class TestAuthDisabledResponses:
+    """Auth-off contracts of the public auth endpoints.
+
+    auth_middleware answers 503 for every internal path when authentication
+    is disabled, so the auth-disabled branches inside login/auth_check (and
+    the token-less guard of change_password) can never execute behind the
+    ASGI stack. The endpoint contracts are asserted on the handler functions
+    directly; the session/config seams are patched like `account_session`
+    does, no product code is touched.
+    """
+
+    def _disable_auth(self, monkeypatch):
+        monkeypatch.setattr(auth, "get_conf", lambda: {"enable_https": "false"})
+        monkeypatch.setattr(auth, "current_context", lambda: SimpleNamespace(has_users=False))
+        monkeypatch.setattr(fss, "current_context", lambda: SimpleNamespace(has_users=False))
+
+    def test_login_reports_auth_disabled(self, monkeypatch):
+        self._disable_auth(monkeypatch)
+        result = asyncio.run(fss.login(
+            fss.LoginRequest(username="admin", password="whatever"),
+            StarletteResponse(),
+            _bare_request(path="/rest/v1/orchestrate/auth/login"),
+            None,
+        ))
+        assert result["message"] == "Authentication disabled"
+        assert result["data"] == {"auth_required": False}
+
+    def test_auth_check_reports_auth_disabled(self, monkeypatch):
+        self._disable_auth(monkeypatch)
+        result = asyncio.run(fss.auth_check(
+            _bare_request("GET", "/rest/v1/orchestrate/auth/check")))
+        assert result["status"] == "success"
+        assert result["data"]["auth_required"] is False
+        assert result["data"]["registration_enabled"] is False
+        assert result["data"]["single_account"] is True
+
+    def test_change_password_requires_login_token(self):
+        request = _bare_request("POST", "/rest/v1/orchestrate/auth/change-password")
+        with pytest.raises(HTTPException) as excinfo:
+            asyncio.run(fss.change_password(
+                fss.ChangePasswordRequest(old_password="whatever", new_password="Abcd1234!"),
+                request))
+        assert excinfo.value.status_code == 401
+
+
+class TestGlobalErrorHandling:
+    """App-level guards: storage envelope, logging middleware, URL/body caps."""
+
+    def test_startup_handler_suppresses_connection_reset(self, monkeypatch):
+        """The startup-installed loop handler swallows ConnectionResetError
+        (WinError 10054 noise on Windows) and forwards everything else to the
+        default handler."""
+        async def scenario():
+            loop = asyncio.get_running_loop()
+            handler = next(h for h in app.router.on_startup
+                           if getattr(h, "__name__", "") == "_setup_exception_handler")
+            await handler()
+            forwarded = []
+            monkeypatch.setattr(loop, "default_exception_handler",
+                                lambda context: forwarded.append(context))
+            loop.call_exception_handler({
+                "exception": ConnectionResetError(10054, "peer reset"),
+                "message": "test reset",
+            })
+            assert forwarded == []
+            loop.call_exception_handler({
+                "exception": ValueError("other failure"),
+                "message": "test other",
+            })
+            assert len(forwarded) == 1
+            assert isinstance(forwarded[0]["exception"], ValueError)
+        asyncio.run(scenario())
+
+    def test_storage_error_from_session_store_uses_public_storage_envelope(self, client, monkeypatch):
+        """A StorageError escaping an endpoint is answered with the mapped
+        public storage envelope, never driver details."""
+        class _BrokenSessionStore:
+            def revoke(self, token):
+                raise StorageUnavailableError("session backend down")
+
+        monkeypatch.setattr(fss, "get_session_store", lambda: _BrokenSessionStore())
+        response = client.post(f"{BASE}/auth/logout")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+    def test_logging_middleware_logs_and_reraises_unhandled_errors(self, monkeypatch):
+        """Errors from downstream are logged with request context and then
+        re-raised (the re-raise keeps upper layers in charge of the response)."""
+        seen = []
+
+        class _SpyLogger:
+            def info(self, *args, **kwargs):
+                seen.append(("info", args))
+
+            def error(self, *args, **kwargs):
+                seen.append(("error", args))
+
+        monkeypatch.setattr(fss, "logger", _SpyLogger())
+        request = _bare_request("POST", "/rest/v1/orchestrate/broken")
+
+        async def exploding(request):
+            raise RuntimeError("kaboom")
+
+        with pytest.raises(RuntimeError, match="kaboom"):
+            asyncio.run(fss.logging_middleware(request, exploding))
+
+        error_lines = [str(args) for kind, args in seen if kind == "error"]
+        assert error_lines
+        assert "kaboom" in error_lines[0]
+        assert "/rest/v1/orchestrate/broken" in error_lines[0]
+
+    def test_uri_too_long_is_rejected_before_routing(self, client):
+        response = client.get(f"{BASE}/auth/check", params={"padding": "a" * 1100})
+        assert response.status_code == 414
+        assert response.text == "URI Too Long"
+
+    def test_oversized_request_body_is_rejected(self, client):
+        response = client.post(
+            f"{BASE}/auth/login",
+            content=b"a" * (1024 * 1024 + 1),
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 413
+        assert "Request body is too large" in response.text
+
+    def test_unreadable_body_stream_answers_bad_request(self, client, monkeypatch):
+        """A request body that cannot be read is answered 400, not crashed."""
+
+        async def broken_stream(self):
+            raise RuntimeError("stream broken")
+            yield b""
+
+        monkeypatch.setattr(StarletteRequest, "stream", broken_stream)
+        response = client.post(f"{BASE}/auth/login", json={"username": "admin", "password": "x"})
+        assert response.status_code == 400
+        assert response.text == "Bad Request"
+
+
+class TestRegistrationAndUserAdmin:
+    """Self-registration opt-in and admin user administration."""
+
+    def _enable_registration(self, monkeypatch):
+        monkeypatch.setattr(fss, "get_conf", lambda: {"auth.register.enabled": "true"})
+        monkeypatch.setattr(fss, "current_context", lambda: SimpleNamespace(has_users=True))
+
+    def test_register_rejects_invalid_username(self, client, monkeypatch):
+        self._enable_registration(monkeypatch)
+        response = client.post(f"{BASE}/auth/register", json={
+            "username": "1bad name", "password": "Abcd1234!"})
+        assert response.status_code == 400
+        assert "Username must start with a letter" in response.json()["message"]
+
+    def test_register_rejects_existing_username(self, client, monkeypatch):
+        self._enable_registration(monkeypatch)
+        monkeypatch.setattr("database.utils.user_store.user_exists", lambda username: True)
+        response = client.post(f"{BASE}/auth/register", json={
+            "username": "newuser", "password": "Abcd1234!"})
+        assert response.status_code == 409
+        assert "Username already exists" in response.json()["message"]
+
+    def test_register_reports_store_failure(self, client, monkeypatch):
+        self._enable_registration(monkeypatch)
+        monkeypatch.setattr("database.utils.user_store.user_exists", lambda username: False)
+        monkeypatch.setattr("database.utils.user_store.create_user",
+                            lambda username, password, **kwargs: False)
+        response = client.post(f"{BASE}/auth/register", json={
+            "username": "newuser", "password": "Abcd1234!"})
+        assert response.status_code == 500
+        assert "Failed to register user" in response.json()["message"]
+
+    def test_list_users_returns_account_list(self, client, monkeypatch):
+        monkeypatch.setattr("database.utils.user_store.list_users",
+                            lambda: [{"username": "admin", "role": "admin"}])
+        response = client.get(f"{BASE}/auth/users")
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data[0]["username"] == "admin"
+        assert data[0]["role"] == "admin"
+
+    def test_delete_user_rejects_admin_username(self, client):
+        response = client.delete(f"{BASE}/auth/users/admin")
+        assert response.status_code == 403
+        assert "Cannot delete admin user" in response.json()["message"]
+
+    def test_delete_unknown_user_returns_404(self, client, monkeypatch):
+        monkeypatch.setattr("database.utils.user_store.delete_user", lambda username: False)
+        response = client.delete(f"{BASE}/auth/users/ghost")
+        assert response.status_code == 404
+        assert "User not found" in response.json()["message"]
+
+
+class TestChangePasswordEndpoint:
+    """POST /auth/change-password contract per persistence mode."""
+
+    _OLD = "OldPass1!"
+    _NEW = "NewPass123!"
+
+    def test_user_mode_rejects_wrong_current_password(self, client, monkeypatch):
+        users = SimpleNamespace(authenticate=lambda username, password: None,
+                                update_password=lambda username, password: False)
+        monkeypatch.setattr(fss, "current_context",
+                            lambda: SimpleNamespace(has_users=True, users=users))
+        response = client.post(f"{BASE}/auth/change-password", json={
+            "old_password": self._OLD, "new_password": self._NEW})
+        assert response.status_code == 401
+        assert "Current password is incorrect" in response.json()["message"]
+
+    def test_user_mode_reports_update_failure(self, client, monkeypatch):
+        users = SimpleNamespace(
+            authenticate=lambda username, password: {"username": username, "role": "user"},
+            update_password=lambda username, password: False)
+        monkeypatch.setattr(fss, "current_context",
+                            lambda: SimpleNamespace(has_users=True, users=users))
+        response = client.post(f"{BASE}/auth/change-password", json={
+            "old_password": self._OLD, "new_password": self._NEW})
+        assert response.status_code == 500
+        assert "Failed to change password" in response.json()["message"]
+
+    def _file_mode(self, monkeypatch):
+        monkeypatch.setattr(fss, "get_conf", lambda: {
+            "access_password": fss._hash_access_password(self._OLD)})
+        monkeypatch.setattr(fss, "current_context", lambda: SimpleNamespace(has_users=False))
+
+    def test_file_mode_reports_missing_conf_file(self, client, monkeypatch):
+        self._file_mode(monkeypatch)
+        real_exists = os.path.exists
+
+        def fake_exists(path):
+            if str(path).endswith("server.conf"):
+                return False
+            return real_exists(path)
+
+        monkeypatch.setattr(os.path, "exists", fake_exists)
+        response = client.post(f"{BASE}/auth/change-password", json={
+            "old_password": self._OLD, "new_password": self._NEW})
+        assert response.status_code == 500
+        assert "server.conf not found" in response.json()["message"]
+
+    def test_file_mode_reports_missing_access_password_key(self, client, monkeypatch):
+        self._file_mode(monkeypatch)
+        real_exists = os.path.exists
+
+        def fake_exists(path):
+            if str(path).endswith("server.conf"):
+                return True
+            return real_exists(path)
+
+        monkeypatch.setattr(os.path, "exists", fake_exists)
+        monkeypatch.setattr(fss, "_update_access_password_in_conf", lambda path, new_hash: False)
+        response = client.post(f"{BASE}/auth/change-password", json={
+            "old_password": self._OLD, "new_password": self._NEW})
+        assert response.status_code == 500
+        assert "access_password key not found" in response.json()["message"]
+
+
+class TestWorkflowCrudErrorPaths:
+    """Parallelism exhaustion and failure mapping for workflow CRUD."""
+
+    def test_list_workflows_reports_busy_when_parallelism_exhausted(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "all_psop_semaphore", _BusyParallelismBudget())
+        response = client.get(f"{BASE}/workflows")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_list_workflows_maps_unexpected_storage_failure(self, client, mock_retrieval):
+        mock_retrieval.list_recent_workflows.side_effect = RuntimeError("index corrupted")
+        response = client.get(f"{BASE}/workflows")
+        assert response.status_code == 500
+        assert "index corrupted" in response.json()["message"]
+
+    def test_get_workflow_reports_busy_when_parallelism_exhausted(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "one_psop_semaphore", _BusyParallelismBudget())
+        response = client.get(f"{BASE}/workflows/wf-1")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_get_workflow_maps_unexpected_storage_failure(self, client, mock_retrieval):
+        mock_retrieval.get_psop_by_id.side_effect = RuntimeError("reader crashed")
+        response = client.get(f"{BASE}/workflows/wf-1")
+        assert response.status_code == 500
+        assert "reader crashed" in response.json()["message"]
+
+    def test_bpmn_export_reports_busy_when_parallelism_exhausted(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "one_psop_semaphore", _BusyParallelismBudget())
+        response = client.get(f"{BASE}/workflows/wf-1/bpmn")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_bpmn_export_maps_storage_failure(self, client, mock_retrieval):
+        mock_retrieval.get_psop_by_id.side_effect = StorageUnavailableError("store offline")
+        response = client.get(f"{BASE}/workflows/wf-1/bpmn")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+    def test_create_workflow_reports_busy_when_parallelism_exhausted(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "save_psop_semaphore", _BusyParallelismBudget())
+        response = client.post(f"{BASE}/workflows", json={"psop": {"id": "x"}})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_create_workflow_maps_invalid_psop_payload_to_500(self, client):
+        response = client.post(f"{BASE}/workflows", json={"psop": {"steps": "not-a-list"}})
+        assert response.status_code == 500
+        assert "PSOP" in response.json()["message"]
+
+    def test_delete_workflow_reports_failed_delete(self, client, mock_retrieval):
+        mock_retrieval.get_psop_by_id.return_value = MagicMock()
+        with patch("orchestrate.core.shared_handlers.SharedHandlers.delete_psop") as mock_delete:
+            mock_delete.return_value.handle.return_value = False
+            response = client.delete(f"{BASE}/workflows/wf-1")
+        assert response.status_code == 500
+        assert "Failed to delete workflow" in response.json()["message"]
+
+    def test_delete_workflow_reports_busy_when_parallelism_exhausted(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "delete_psop_semaphore", _BusyParallelismBudget())
+        response = client.delete(f"{BASE}/workflows/wf-1")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_delete_workflow_maps_storage_failure(self, client, mock_retrieval):
+        mock_retrieval.get_psop_by_id.side_effect = StorageUnavailableError("store offline")
+        response = client.delete(f"{BASE}/workflows/wf-1")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+    def test_delete_workflow_maps_unexpected_failure(self, client, mock_retrieval):
+        mock_retrieval.get_psop_by_id.side_effect = RuntimeError("delete crashed")
+        response = client.delete(f"{BASE}/workflows/wf-1")
+        assert response.status_code == 500
+        assert "delete crashed" in response.json()["message"]
+
+
+class TestParsePdfErrorPaths:
+    """Size cap, storage failures and parallelism for /parse-pdf."""
+
+    def test_oversized_pdf_upload_is_rejected(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "MAX_FILE_SIZE_BYTES", 100)
+        response = client.post(f"{BASE}/parse-pdf", files={
+            "file": ("big.pdf", BytesIO(b"%PDF-1.4 " + b"x" * 100))})
+        assert response.status_code == 413
+        assert "File size exceeds maximum allowed" in response.json()["message"]
+
+    def test_storage_failure_is_mapped_to_503(self, client, mock_parser, monkeypatch):
+        def _raise(*args, **kwargs):
+            raise StorageUnavailableError("package store offline")
+
+        monkeypatch.setattr(fss.solution_package_manager, "store_solution_package", _raise)
+        mock_parser.parse_pdf_all_chapters.return_value = {
+            "5. Interaction Flow": "# md", "1. Overview": "ov"}
+        response = client.post(f"{BASE}/parse-pdf", files={
+            "file": ("test.pdf", BytesIO(b"%PDF-1.4 test"))})
+        assert response.status_code == 503
+        assert "Solution package storage unavailable" in response.json()["message"]
+
+    def test_reports_busy_when_parallelism_exhausted(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "parse_pdf_semaphore", _BusyParallelismBudget())
+        response = client.post(f"{BASE}/parse-pdf", files={
+            "file": ("test.pdf", BytesIO(b"%PDF-1.4 test"))})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_parser_storage_failure_is_mapped_to_public_envelope(self, client, mock_parser):
+        mock_parser.parse_pdf_all_chapters.side_effect = StorageUnavailableError("parser backend down")
+        response = client.post(f"{BASE}/parse-pdf", files={
+            "file": ("test.pdf", BytesIO(b"%PDF-1.4 test"))})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+
+class TestPreflowGenerationErrorPaths:
+    """POST /generate-from-preflow failure mapping."""
+
+    _PREFLOW = {"name": "p1", "description": "d", "steps_md": "# md"}
+
+    def _generated_psop(self):
+        return PSOP.model_validate({
+            "id": "wf-generated", "name": "Generated",
+            "steps": [{"name": "step1", "subtasks": [
+                {"task_id": "t1", "description": "d", "agent": "a", "skill": "s"}]}],
+        })
+
+    def test_generation_survives_solution_package_link_failure(self, client, monkeypatch):
+        """A failed solution-package backlink only logs a warning: the
+        generated workflow is still saved and returned."""
+
+        def _broken_link(*args, **kwargs):
+            raise RuntimeError("link failed")
+
+        monkeypatch.setattr(fss.solution_package_manager, "link_workflow", _broken_link)
+        monkeypatch.setattr(SharedHandlers, "_save_handle", _RecordingHandler())
+        with patch("orchestrate.server.frontend_support_server.PsopGenerator") as mock_gen_class:
+            mock_gen_class.return_value.generate_psop_workflow.return_value = self._generated_psop()
+            response = client.post(f"{BASE}/generate-from-preflow", json={
+                "preflow": self._PREFLOW})
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["id"] == "wf-generated"
+        assert data["source"] == "solution_package"
+
+    def test_reports_busy_when_parallelism_exhausted(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "plan_semaphore", _BusyParallelismBudget())
+        response = client.post(f"{BASE}/generate-from-preflow", json={
+            "preflow": self._PREFLOW})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_unmatched_agent_tasks_map_to_422(self, client):
+        with patch("orchestrate.server.frontend_support_server.PsopGenerator") as mock_gen_class:
+            mock_gen_class.return_value.generate_psop_workflow.side_effect = WorkflowGeneratorError(
+                "no registered agent can run step step1")
+            response = client.post(f"{BASE}/generate-from-preflow", json={
+                "preflow": self._PREFLOW})
+        assert response.status_code == 422
+        assert "no registered agent can run step step1" in response.json()["message"]
+
+    def test_save_storage_failure_maps_to_503(self, client, monkeypatch):
+        monkeypatch.setattr(SharedHandlers, "_save_handle", _ExplodingStorageHandler())
+        with patch("orchestrate.server.frontend_support_server.PsopGenerator") as mock_gen_class:
+            mock_gen_class.return_value.generate_psop_workflow.return_value = self._generated_psop()
+            response = client.post(f"{BASE}/generate-from-preflow", json={
+                "preflow": self._PREFLOW})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+    def test_unexpected_failure_maps_to_500(self, client):
+        with patch("orchestrate.server.frontend_support_server.PsopGenerator") as mock_gen_class:
+            mock_gen_class.return_value.generate_psop_workflow.side_effect = RuntimeError(
+                "generator crashed")
+            response = client.post(f"{BASE}/generate-from-preflow", json={
+                "preflow": self._PREFLOW})
+        assert response.status_code == 500
+        assert "generator crashed" in response.json()["message"]
+
+
+class TestRoleCatalogErrorPaths:
+    """GET /role-catalog failure mapping."""
+
+    def test_http_errors_from_catalog_loader_pass_through(self, client, monkeypatch):
+        def _raise(*args, **kwargs):
+            raise HTTPException(503, "catalog busy")
+
+        monkeypatch.setattr(fss, "load_generation_context", _raise)
+        response = client.get(f"{BASE}/role-catalog")
+        assert response.status_code == 503
+        assert response.json()["message"] == "catalog busy"
+
+    def test_unexpected_failure_maps_to_500(self, client, monkeypatch):
+        def _raise(*args, **kwargs):
+            raise RuntimeError("catalog loader crashed")
+
+        monkeypatch.setattr(fss, "load_generation_context", _raise)
+        response = client.get(f"{BASE}/role-catalog")
+        assert response.status_code == 500
+        assert response.json()["message"] == "Role catalog unavailable"
+
+
+class TestIntentGenerationErrorPaths:
+    """POST /generate-from-intent failure mapping."""
+
+    def test_requires_agent_cards_when_no_role_catalog(self, client, mock_agent_lib):
+        mock_agent_lib.return_value = []
+        response = client.post(f"{BASE}/generate-from-intent", json={
+            "user_intent": "build a workflow"})
+        assert response.status_code == 404
+        assert "No available AgentCards found" in response.json()["message"]
+
+    def test_save_role_rejection_maps_to_422(self, client, mock_agent_lib, monkeypatch):
+        class _RejectingHandler:
+            def handle(self, psop):
+                raise RoleGenerationError("INVALID_ROLE_SKILL", "role not approved")
+
+        monkeypatch.setattr(SharedHandlers, "_save_handle", _RejectingHandler())
+        mock_agent_lib.return_value = [AgentCard()]
+        with patch("orchestrate.server.frontend_support_server.IntentPsopGenerator") as mock_gen_class:
+            mock_gen_class.return_value.generate_psop_from_intent.return_value = _gate_role_psop()
+            response = client.post(f"{BASE}/generate-from-intent", json={
+                "user_intent": "optimize energy"})
+        assert response.status_code == 422
+        assert response.json()["message"]["code"] == "INVALID_ROLE_SKILL"
+
+    def test_save_failure_reraises_under_role_context(self, client, monkeypatch, tmp_path):
+        """With a role catalog attached, a plain save failure is no longer
+        non-fatal: the endpoint re-raises and the client sees a 500."""
+        catalog_file = _gate_catalog(tmp_path)
+        monkeypatch.setattr("orchestrate.core.role_generation.configured_catalog_path",
+                            lambda: catalog_file)
+        monkeypatch.setattr(SharedHandlers, "_save_handle", _ExplodingHandler())
+        with patch("orchestrate.server.frontend_support_server.IntentPsopGenerator") as mock_gen_class:
+            mock_gen_class.return_value.generate_psop_from_intent.return_value = _gate_role_psop()
+            response = client.post(f"{BASE}/generate-from-intent", json={
+                "user_intent": "optimize energy", "binding": "role"})
+        assert response.status_code == 500
+        assert "storage down" in response.json()["message"]
+
+    def test_save_storage_failure_maps_to_503_under_role_context(self, client, monkeypatch, tmp_path):
+        """A storage-backend outage while saving a role-bound workflow maps
+        to the public storage envelope instead of a generic 500."""
+        catalog_file = _gate_catalog(tmp_path)
+        monkeypatch.setattr("orchestrate.core.role_generation.configured_catalog_path",
+                            lambda: catalog_file)
+        monkeypatch.setattr(SharedHandlers, "_save_handle", _ExplodingStorageHandler())
+        with patch("orchestrate.server.frontend_support_server.IntentPsopGenerator") as mock_gen_class:
+            mock_gen_class.return_value.generate_psop_from_intent.return_value = _gate_role_psop()
+            response = client.post(f"{BASE}/generate-from-intent", json={
+                "user_intent": "optimize energy", "binding": "role"})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+    def test_reports_busy_when_parallelism_exhausted(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "generate_semaphore", _BusyParallelismBudget())
+        response = client.post(f"{BASE}/generate-from-intent", json={
+            "user_intent": "build a workflow"})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_unmatched_agent_tasks_map_to_422(self, client, mock_agent_lib):
+        mock_agent_lib.return_value = [AgentCard()]
+        with patch("orchestrate.server.frontend_support_server.IntentPsopGenerator") as mock_gen_class:
+            mock_gen_class.return_value.generate_psop_from_intent.side_effect = WorkflowGeneratorError(
+                "no agent matches requested skills")
+            response = client.post(f"{BASE}/generate-from-intent", json={
+                "user_intent": "optimize energy"})
+        assert response.status_code == 422
+        assert "no agent matches requested skills" in response.json()["message"]
+
+
+class TestRetrievalErrorPaths:
+    """Intent retrieval endpoints: parallelism and failure mapping."""
+
+    def test_retrieve_by_intent_reports_busy(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "retrieve_semaphore", _BusyParallelismBudget())
+        response = client.post(f"{BASE}/retrieve-by-intent", json={"user_intent": "x"})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_retrieve_by_intent_maps_storage_failure(self, client, mock_retrieval):
+        mock_retrieval.retrieve_psop_by_intent.side_effect = StorageUnavailableError("store offline")
+        response = client.post(f"{BASE}/retrieve-by-intent", json={"user_intent": "x"})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+    def test_retrieve_by_intent_maps_unexpected_failure(self, client, mock_retrieval):
+        mock_retrieval.retrieve_psop_by_intent.side_effect = RuntimeError("retriever crashed")
+        response = client.post(f"{BASE}/retrieve-by-intent", json={"user_intent": "x"})
+        assert response.status_code == 500
+        assert "retriever crashed" in response.json()["message"]
+
+    def test_retrieve_topn_reports_busy(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "retrieve_semaphore", _BusyParallelismBudget())
+        response = client.post(f"{BASE}/retrieve-topn-by-intent", json={
+            "user_intent": "x", "top_n": 2})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_retrieve_topn_maps_storage_failure(self, client, mock_retrieval):
+        mock_retrieval.retrieve_psop_by_intent_topn.side_effect = StorageUnavailableError("store offline")
+        response = client.post(f"{BASE}/retrieve-topn-by-intent", json={
+            "user_intent": "x", "top_n": 2})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+    def test_retrieve_topn_maps_unexpected_failure(self, client, mock_retrieval):
+        mock_retrieval.retrieve_psop_by_intent_topn.side_effect = RuntimeError("topn crashed")
+        response = client.post(f"{BASE}/retrieve-topn-by-intent", json={
+            "user_intent": "x", "top_n": 2})
+        assert response.status_code == 500
+        assert "topn crashed" in response.json()["message"]
+
+
+class TestAgentCardsListingErrorPaths:
+    """GET /agent-cards: parallelism and failure mapping."""
+
+    def test_reports_busy_when_parallelism_exhausted(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "agent_cards_semaphore", _BusyParallelismBudget())
+        response = client.get(f"{BASE}/agent-cards")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_http_errors_from_registry_pass_through(self, client, mock_agent_lib):
+        mock_agent_lib.side_effect = HTTPException(404, "registry has no agents")
+        response = client.get(f"{BASE}/agent-cards")
+        assert response.status_code == 404
+        assert response.json()["message"] == "registry has no agents"
+
+    def test_storage_failure_maps_to_public_envelope(self, client, mock_agent_lib):
+        mock_agent_lib.side_effect = StorageUnavailableError("registry store offline")
+        response = client.get(f"{BASE}/agent-cards")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+    def test_unexpected_failure_maps_to_500(self, client, mock_agent_lib):
+        mock_agent_lib.side_effect = RuntimeError("registry client crashed")
+        response = client.get(f"{BASE}/agent-cards")
+        assert response.status_code == 500
+        assert "registry client crashed" in response.json()["message"]
+
+
+class TestAgentCardWriteErrorPaths:
+    """PUT/DELETE /agent-cards registry proxy: parallelism and failure mapping."""
+
+    @pytest.fixture
+    def mock_registry_client(self):
+        with patch("orchestrate.server.frontend_support_server.AgentRegistryClientFactory") as mock_factory:
+            client_mock = MagicMock()
+            client_mock.update_full = AsyncMock(return_value={"results": []})
+            client_mock.deregister = AsyncMock(return_value={"deleted": True})
+            client_mock.close = AsyncMock(return_value=None)
+            mock_factory.return_value.create_from_env.return_value = client_mock
+            yield client_mock
+
+    def test_update_reports_busy_when_parallelism_exhausted(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "agent_card_write_semaphore", _BusyParallelismBudget())
+        response = client.put(f"{BASE}/agent-cards/OrgA/AgentA", json=AGENT_CARD_PAYLOAD)
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_update_rejects_unparseable_card_payload(self, client, mock_registry_client):
+        """A dict body that does not decode into the AgentCard protobuf is
+        rejected 400 before the registry is contacted."""
+        response = client.put(f"{BASE}/agent-cards/OrgA/AgentA",
+                              json={"nonsense_field": 1, "name": "AgentA"})
+        assert response.status_code == 400
+        assert "Invalid AgentCard payload" in response.json()["message"]
+        mock_registry_client.update_full.assert_not_awaited()
+
+    def test_update_uses_fallback_detail_for_non_json_registry_error(self, client, mock_registry_client):
+        """When the registry error body is not JSON, the proxy falls back to
+        the HTTP error text instead of leaking a parse failure."""
+        request = httpx.Request("PUT", "http://registry/agent-cards")
+        error_response = httpx.Response(503, request=request, content=b"<html>oops</html>")
+        mock_registry_client.update_full.side_effect = httpx.HTTPStatusError(
+            "registry unavailable (503)", request=request, response=error_response)
+        response = client.put(f"{BASE}/agent-cards/OrgA/AgentA", json=AGENT_CARD_PAYLOAD)
+        assert response.status_code == 502
+        assert "registry unavailable (503)" in response.json()["message"]
+
+    def test_update_maps_storage_failure(self, client, mock_registry_client):
+        mock_registry_client.update_full.side_effect = StorageUnavailableError("registry store down")
+        response = client.put(f"{BASE}/agent-cards/OrgA/AgentA", json=AGENT_CARD_PAYLOAD)
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+    def test_update_maps_unexpected_failure(self, client, mock_registry_client):
+        mock_registry_client.update_full.side_effect = RuntimeError("registry client crashed")
+        response = client.put(f"{BASE}/agent-cards/OrgA/AgentA", json=AGENT_CARD_PAYLOAD)
+        assert response.status_code == 500
+        assert "registry client crashed" in response.json()["message"]
+
+    def test_delete_reports_busy_when_parallelism_exhausted(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "agent_card_write_semaphore", _BusyParallelismBudget())
+        response = client.delete(f"{BASE}/agent-cards/OrgA/AgentA")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_delete_maps_storage_failure(self, client, mock_registry_client):
+        mock_registry_client.deregister.side_effect = StorageUnavailableError("registry store down")
+        response = client.delete(f"{BASE}/agent-cards/OrgA/AgentA")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+    def test_delete_maps_unexpected_failure(self, client, mock_registry_client):
+        mock_registry_client.deregister.side_effect = RuntimeError("registry client crashed")
+        response = client.delete(f"{BASE}/agent-cards/OrgA/AgentA")
+        assert response.status_code == 500
+        assert "registry client crashed" in response.json()["message"]
+
+
+class TestTemplateEndpoints:
+    """GET /templates and POST /templates/{id}/import."""
+
+    _BUNDLED_ID = "template_spn_cross_city_diagnosis"
+
+    def test_import_loads_bundled_template_for_editing(self, client):
+        response = client.post(f"{BASE}/templates/{self._BUNDLED_ID}/import")
+        assert response.status_code == 201
+        data = response.json()["data"]
+        assert data["id"] != self._BUNDLED_ID
+        assert data["name"]
+        assert data["steps"]
+
+    def test_import_reports_busy_when_parallelism_exhausted(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "save_psop_semaphore", _BusyParallelismBudget())
+        response = client.post(f"{BASE}/templates/whatever/import")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_list_reports_corrupt_template_file(self, client, tmp_path, monkeypatch):
+        (tmp_path / "broken.json").write_text("{not json", encoding="utf-8")
+        monkeypatch.setattr(fss, "_templates_dir", tmp_path)
+        response = client.get(f"{BASE}/templates")
+        assert response.status_code == 500
+        assert response.json()["message"]
+
+    def test_import_reports_corrupt_template_file(self, client, tmp_path, monkeypatch):
+        (tmp_path / "broken.json").write_text("{not json", encoding="utf-8")
+        monkeypatch.setattr(fss, "_templates_dir", tmp_path)
+        response = client.post(f"{BASE}/templates/whatever/import")
+        assert response.status_code == 500
+        assert response.json()["message"]
+
+
+class TestExecuteAndDispatchErrorPaths:
+    """GET /execute and GET /dispatch guards."""
+
+    def test_execute_rejects_empty_psop_id(self, client):
+        response = client.get(f"{BASE}/execute", params={"psop_id": ""})
+        assert response.status_code == 400
+        assert "Missing psop_id" in response.json()["message"]
+
+    def test_execute_reports_busy_when_dispatch_budget_exhausted(self, client, mock_retrieval,
+                                                                 mock_agent_lib, monkeypatch):
+        mock_retrieval.get_psop_by_id.return_value = MagicMock()
+        mock_agent_lib.return_value = [AgentCard()]
+
+        async def busy(*args, **kwargs):
+            raise anyio.WouldBlock
+
+        monkeypatch.setattr(fss, "dispatch_intent_sse", busy)
+        response = client.get(f"{BASE}/execute", params={"psop_id": "wf-1"})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_execute_maps_storage_failure(self, client, mock_retrieval):
+        mock_retrieval.get_psop_by_id.side_effect = StorageUnavailableError("store offline")
+        response = client.get(f"{BASE}/execute", params={"psop_id": "wf-1"})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+    def test_execute_maps_unexpected_failure(self, client, mock_retrieval):
+        mock_retrieval.get_psop_by_id.side_effect = RuntimeError("execute crashed")
+        response = client.get(f"{BASE}/execute", params={"psop_id": "wf-1"})
+        assert response.status_code == 500
+        assert "execute crashed" in response.json()["message"]
+
+    def test_dispatch_reports_busy_when_dispatch_budget_exhausted(self, client, mock_agent_lib,
+                                                                  monkeypatch):
+        mock_agent_lib.return_value = [AgentCard()]
+
+        async def busy(*args, **kwargs):
+            raise anyio.WouldBlock
+
+        monkeypatch.setattr(fss, "dispatch_intent_sse", busy)
+        response = client.get(f"{BASE}/dispatch", params={
+            "intent": "diagnose the cell", "agent_name": "host-a"})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_dispatch_passes_registry_http_errors_through(self, client, mock_agent_lib):
+        mock_agent_lib.side_effect = HTTPException(404, "No available agents found")
+        response = client.get(f"{BASE}/dispatch", params={
+            "intent": "diagnose the cell", "agent_name": "host-a"})
+        assert response.status_code == 404
+        assert response.json()["message"] == "No available agents found"
+
+    def test_dispatch_maps_storage_failure(self, client, mock_agent_lib):
+        mock_agent_lib.side_effect = StorageUnavailableError("registry store offline")
+        response = client.get(f"{BASE}/dispatch", params={
+            "intent": "diagnose the cell", "agent_name": "host-a"})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+    def test_dispatch_maps_unexpected_failure(self, client, mock_agent_lib):
+        mock_agent_lib.side_effect = RuntimeError("dispatch crashed")
+        response = client.get(f"{BASE}/dispatch", params={
+            "intent": "diagnose the cell", "agent_name": "host-a"})
+        assert response.status_code == 500
+        assert "dispatch crashed" in response.json()["message"]
+
+
+class TestExecutionRecordEndpoints:
+    """Execution record listing/detail/delete failure mapping."""
+
+    def _handler(self, monkeypatch, **attrs):
+        handler = MagicMock()
+        for name, value in attrs.items():
+            setattr(handler, name, value)
+        monkeypatch.setattr(fss, "get_storage_handler", lambda interface_type: handler)
+        return handler
+
+    def test_delete_reports_missing_record(self, client, monkeypatch):
+        self._handler(monkeypatch, handle=MagicMock(return_value=False))
+        monkeypatch.setattr(fss, "observation_enabled", lambda: False)
+        response = client.delete(f"{BASE}/execution-records/er-missing")
+        assert response.status_code == 404
+        assert "er-missing" in response.json()["message"]
+
+    def test_delete_maps_unexpected_failure(self, client, monkeypatch):
+        self._handler(monkeypatch, handle=MagicMock(side_effect=RuntimeError("record store crashed")))
+        response = client.delete(f"{BASE}/execution-records/er-1")
+        assert response.status_code == 500
+        assert "record store crashed" in response.json()["message"]
+
+    def test_list_passes_http_errors_through(self, client, monkeypatch):
+        self._handler(monkeypatch,
+                      handle=MagicMock(side_effect=HTTPException(404, "records unavailable")))
+        response = client.get(f"{BASE}/execution-records")
+        assert response.status_code == 404
+        assert response.json()["message"] == "records unavailable"
+
+    def test_list_maps_unexpected_failure(self, client, monkeypatch):
+        self._handler(monkeypatch, handle=MagicMock(side_effect=RuntimeError("record list crashed")))
+        response = client.get(f"{BASE}/execution-records")
+        assert response.status_code == 500
+        assert "record list crashed" in response.json()["message"]
+
+    def test_get_returns_observed_record_first(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "observed_detail",
+                            lambda execution_id: {"execution_id": execution_id, "status": "RUNNING"})
+        response = client.get(f"{BASE}/execution-records/er-observed")
+        assert response.status_code == 200
+        assert response.json()["data"]["execution_id"] == "er-observed"
+
+    def test_get_maps_illegal_id_to_400(self, client, monkeypatch):
+        self._handler(monkeypatch,
+                      handle=MagicMock(side_effect=WorkflowStorageError("illegal record id")))
+        monkeypatch.setattr(fss, "observed_detail", lambda execution_id: None)
+        response = client.get(f"{BASE}/execution-records/er-bad")
+        assert response.status_code == 400
+        assert "illegal record id" in response.json()["message"]
+
+    def test_get_maps_storage_failure(self, client, monkeypatch):
+        self._handler(monkeypatch,
+                      handle=MagicMock(side_effect=StorageUnavailableError("record store offline")))
+        monkeypatch.setattr(fss, "observed_detail", lambda execution_id: None)
+        response = client.get(f"{BASE}/execution-records/er-1")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+    def test_get_maps_unexpected_failure(self, client, monkeypatch):
+        self._handler(monkeypatch, handle=MagicMock(side_effect=RuntimeError("record read crashed")))
+        monkeypatch.setattr(fss, "observed_detail", lambda execution_id: None)
+        response = client.get(f"{BASE}/execution-records/er-1")
+        assert response.status_code == 500
+        assert "record read crashed" in response.json()["message"]
+
+
+class TestLegacyPsopAliases:
+    """Legacy /psops aliases expose the same CRUD surface behind the gate."""
+
+    def test_legacy_get_workflow_returns_psop(self, client, mock_retrieval):
+        psop = MagicMock()
+        psop.model_dump.return_value = {"id": "wf-1", "name": "legacy"}
+        mock_retrieval.get_psop_by_id.return_value = psop
+        response = client.get("/psops/wf-1")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["code"] == 200
+        assert data["data"]["id"] == "wf-1"
+
+    def test_legacy_save_workflow_creates_psop(self, client, sample_psop_dict, monkeypatch):
+        monkeypatch.setattr(SharedHandlers, "_save_handle", _RecordingHandler())
+        response = client.post("/psops", json={"psop": sample_psop_dict})
+        assert response.status_code == 201
+        data = response.json()
+        assert data["code"] == 201
+        assert data["data"]["workflow_id"] == sample_psop_dict["id"]
+
+    def test_legacy_save_reports_busy_when_parallelism_exhausted(self, client, sample_psop_dict,
+                                                                 monkeypatch):
+        monkeypatch.setattr(fss, "save_psop_semaphore", _BusyParallelismBudget())
+        response = client.post("/psops", json={"psop": sample_psop_dict})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_legacy_save_maps_storage_failure(self, client, sample_psop_dict, monkeypatch):
+        monkeypatch.setattr(SharedHandlers, "_save_handle", _ExplodingStorageHandler())
+        response = client.post("/psops", json={"psop": sample_psop_dict})
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+    def test_legacy_save_maps_unexpected_failure(self, client, sample_psop_dict, monkeypatch):
+        class _FailingHandler:
+            def handle(self, psop):
+                raise RuntimeError("legacy save crashed")
+
+        monkeypatch.setattr(SharedHandlers, "_save_handle", _FailingHandler())
+        response = client.post("/psops", json={"psop": sample_psop_dict})
+        assert response.status_code == 500
+        assert "legacy save crashed" in response.json()["message"]
+
+    def test_legacy_delete_workflow_deletes_psop(self, client, mock_retrieval):
+        mock_retrieval.get_psop_by_id.return_value = MagicMock()
+        with patch("orchestrate.core.shared_handlers.SharedHandlers.delete_psop") as mock_delete:
+            mock_delete.return_value.handle.return_value = True
+            response = client.delete("/psops/wf-1")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["code"] == 200
+        assert "wf-1" in data["message"]
+
+    def test_legacy_delete_reports_busy_when_parallelism_exhausted(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "delete_psop_semaphore", _BusyParallelismBudget())
+        response = client.delete("/psops/wf-1")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Server is busy"
+
+    def test_legacy_delete_maps_storage_failure(self, client, mock_retrieval):
+        mock_retrieval.get_psop_by_id.side_effect = StorageUnavailableError("store offline")
+        response = client.delete("/psops/wf-1")
+        assert response.status_code == 503
+        assert response.json()["message"] == "Storage backend unavailable"
+
+    def test_legacy_delete_maps_unexpected_failure(self, client, mock_retrieval):
+        mock_retrieval.get_psop_by_id.side_effect = RuntimeError("legacy delete crashed")
+        response = client.delete("/psops/wf-1")
+        assert response.status_code == 500
+        assert "legacy delete crashed" in response.json()["message"]

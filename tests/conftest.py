@@ -58,6 +58,21 @@ def _suppress_module_side_effects(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_rate_limiter_storage():
+   """Keep the shared moving-window limiter state from leaking between tests.
+
+   The suite issues hundreds of requests from the same client address; without
+   a reset, the per-second buckets accumulate across tests and unrelated cases
+   fail with 429 depending on machine speed.
+   """
+   from orchestrate.server import middleware
+
+   middleware.sync_storage.reset()
+   yield
+   middleware.sync_storage.reset()
+
+
+@pytest.fixture(autouse=True)
 def role_execution_pilot_admission(monkeypatch):
    """REQ74 tests run in an explicit technical-pilot admission state.
 
