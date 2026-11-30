@@ -215,7 +215,9 @@ const WorkflowViewDetails = ({ selected, isDark, onClose }) => {
                                         {t('workflow.panel.agentName')}
                                     </div>
                                     <div className="flex items-center gap-2 flex-wrap">
-                                        <span className="text-[13px] font-bold truncate">{selectedTask.agent || '-'}</span>
+                                        <span className="text-[13px] font-bold truncate" title={selectedTask.agent}>
+                                            {selectedTask.roleName || selectedTask.agent || '-'}
+                                        </span>
                                         <AgentRegistryBadges info={matchAgentInfo(registry, selectedTask.agent)} isDark={isDark} t={t} />
                                     </div>
                                 </div>
@@ -294,8 +296,8 @@ const WorkflowViewDetails = ({ selected, isDark, onClose }) => {
                                             : 'bg-white border-slate-200 hover:bg-slate-50 hover:border-slate-300'}`}
                                     >
                                         <div className="flex items-center justify-between gap-2">
-                                            <span className={`inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wide text-white px-2 py-0.5 rounded-md ${agentAvatarClass(task.agent)}`}>
-                                                {task.agent || '-'}
+                                            <span className={`inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wide text-white px-2 py-0.5 rounded-md ${agentAvatarClass(task.agent)}`} title={task.agent}>
+                                                {task.roleName || task.agent || '-'}
                                             </span>
                                             <span className={`inline-flex items-center gap-1 text-[10px] font-semibold ${chip.chip.split(' ').slice(2).join(' ')}`}>
                                                 <span className={`w-1.5 h-1.5 rounded-full ${chip.dot}`} />
@@ -999,6 +1001,9 @@ const FlowInner = ({
     const displayNodes = useMemo(() => decorateRoleNodes(mode === 'view' ? viewPositionNodes : editNodes, displayCatalog),
         [mode, viewPositionNodes, editNodes, displayCatalog]);
     const displayEdges = mode === 'view' ? viewPositionEdges : editEdges;
+    const viewDetailNode = viewSelectedElement && (
+        displayNodes.find(node => node.id === viewSelectedElement.node.id) ?? viewSelectedElement.node
+    );
     return (
         <div ref={containerRef} className={`h-full w-full relative overflow-hidden select-none transition-colors duration-300 ${themeClasses.container}`}>
             <ReactFlow
@@ -1083,6 +1088,7 @@ const FlowInner = ({
                                 isDark={isDark}
                                 selected={{
                                     ...viewSelectedElement,
+                                    node: viewDetailNode,
                                     onSelectSubtask: (subtaskIndex) => selectViewNode(viewSelectedElement.node, subtaskIndex),
                                 }}
                                 onClose={() => {
