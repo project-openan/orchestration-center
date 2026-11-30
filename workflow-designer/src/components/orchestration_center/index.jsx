@@ -95,16 +95,15 @@ const OrchestrationCenter = ({ isDark, mode }) => {
     const { t, i18n } = useTranslation();
     const [workflows, setWorkflows] = useState([]);
     const [selectedId, setSelectedId] = useState(null);
-    const [openedFromPackage, setOpenedFromPackage] = useState(false);
     const [currentWf, setCurrentWf] = useState(null);
     const [searchTerm, setSearchTerm] = useState('');
     const homeView = mode === 'manage' ? 'browse' : 'welcome';
     const [activeView, setActiveView] = useState(homeView); // 'welcome' | 'browse' | 'detail' | 'ai' | 'editor' | 'packages'
+    const [detailBackView, setDetailBackView] = useState(homeView);
     const [aiPrompt, setAiPrompt] = useState("");
     const [generationBinding, setGenerationBinding] = useState('role');
     const [generationError, setGenerationError] = useState(null);
     const [showConfig, setShowConfig] = useState(false);
-    const [browseMode, setBrowseMode] = useState('view');
     const [progress, setProgress] = useState(0);
     const [nodes, setNodes] = useState([]);
     const [edges, setEdges] = useState([]);
@@ -224,6 +223,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
         try {
             setGenerationError(null);
             const design = await generateSpgFromPdf(file, generationBinding);
+            setDetailBackView(homeView);
             setCurrentWf({ id: design.id, name: design.name, rawText: design });
             setSelectedId(design.id);
             setSavedWorkflowId(null);
@@ -327,14 +327,16 @@ const OrchestrationCenter = ({ isDark, mode }) => {
     useEffect(() => {
         if (!selectedId) {
             setCurrentWf(null);
+            setDetailLoading(false);
             return;
         }
 
+        let cancelled = false;
         (async () => {
             try {
                 setDetailLoading(true);
                 const res = await getWorkflowById(selectedId);
-                if (res?.status === 'success') {
+                if (!cancelled && res?.status === 'success') {
                     const detailData = res.data;
 
                     setCurrentWf({
@@ -348,14 +350,14 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                     setNodes(n);
                     setEdges(e);
 
-                    if (activeView !== 'editor' && activeView !== 'browse') setActiveView('detail');
                 }
             } catch (e) {
                 console.error("Failed to obtain PSOP details:", e);
             } finally {
-                setDetailLoading(false);
+                if (!cancelled) setDetailLoading(false);
             }
         })();
+        return () => { cancelled = true; };
     }, [selectedId]);
 
     const handleDeleteWorkflow = async () => {
@@ -504,6 +506,13 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                 return (
                     <div className="h-full flex flex-col animate-in fade-in duration-300">
                         <div className="shrink-0 px-6 py-4 border-b border-zinc-100 dark:border-zinc-800 flex items-center gap-3 flex-wrap">
+                            {homeView !== 'browse' && (
+                                <button type="button" onClick={() => { setSearchTerm(''); setActiveView(homeView); }}
+                                    className="group flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-all">
+                                    <ArrowLeft size={14} className="group-hover:-translate-x-1 transition-transform" />
+                                    {t('orchestration.back_to_options')}
+                                </button>
+                            )}
                             <div className="relative ml-auto">
                                 <input
                                     type="text"
@@ -585,7 +594,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                                                     <td className="px-4 py-3 rounded-r-xl border-y border-r border-zinc-100 dark:border-zinc-800">
                                                         <div className="flex items-center gap-2">
                                                             <button
-                                                                onClick={() => { setSelectedId(wf.id); setBrowseMode('view'); setActiveView('detail'); }}
+                                                                onClick={() => { setSelectedId(wf.id); setDetailBackView('browse'); setActiveView('detail'); }}
                                                                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-black bg-blue-600 hover:bg-blue-500 text-white shadow-sm transition-colors"
                                                             >
                                                                 <Eye size={12} />
@@ -650,9 +659,8 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                                 onBack={() => setActiveView('welcome')}
                                 onImportPdf={handleImportPdfFromPackage}
                                 onViewWorkflow={(wfId) => {
-                                    setOpenedFromPackage(true);
+                                    setDetailBackView('packages');
                                     setSelectedId(wfId);
-                                    setBrowseMode('view');
                                     setActiveView('detail');
                                 }}
                                 loading={loading && loadingStatus !== LOADING_STAGES.IDLE}
@@ -845,20 +853,6 @@ case 'ai':
                 <div
                     className="px-10 py-6 border-b border-zinc-50 dark:border-zinc-800 flex justify-between items-center  bg-white dark:bg-zinc-900 backdrop-blur-md shrink-0">
                     <div className="flex items-center gap-4">
-                        {activeView === 'detail' && openedFromPackage && (
-                            <button
-                                onClick={() => {
-                                    setActiveView('packages');
-                                    setSelectedId(null);
-                                    setCurrentWf(null);
-                                    setOpenedFromPackage(false);
-                                }}
-                                className="group flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-all"
-                            >
-                                <ArrowLeft size={14} className="group-hover:-translate-x-1 transition-transform" />
-                                {t('orchestration.back_to_packages')}
-                            </button>
-                        )}
                         {(activeView === 'editor' || activeView === 'ai') && (
                             <button
                                 onClick={() => {
@@ -880,11 +874,16 @@ case 'ai':
 
                             {activeView === 'detail' && (
                                 <button
-                                    onClick={() => setActiveView(homeView)}
+                                    onClick={() => {
+                                        setSelectedId(null);
+                                        setCurrentWf(null);
+                                        setActiveView(detailBackView);
+                                    }}
                                     className="group flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-all uppercase tracking-widest"
                                 >
                                     <ArrowLeft size={14} className="group-hover:-translate-x-1 transition-transform" />
-                                    {t('orchestration.back_to_list')}
+                                    {t(detailBackView === 'packages' ? 'orchestration.back_to_packages'
+                                        : detailBackView === 'browse' ? 'orchestration.back_to_list' : 'orchestration.back_to_options')}
                                 </button>
                             )}
                         {activeView === 'detail' && (

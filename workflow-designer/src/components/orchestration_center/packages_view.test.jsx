@@ -67,6 +67,24 @@ describe('builder mode SPG import navigation', () => {
         spy.mockRestore();
     });
 
+    it('returns from a workflow detail to Manage Workflows and then back to the welcome cards', async () => {
+        apiMocks.getWorkflow.mockResolvedValue({ status: 'success', data: [{ workflow_id: 'wf', name: 'Workflow' }] });
+        let resolveDetail;
+        apiMocks.getWorkflowById.mockReturnValueOnce(new Promise(resolve => { resolveDetail = resolve; }));
+        await act(async () => root.render(<OrchestrationCenter isDark={false} />));
+        const click = async key => act(async () => [...container.querySelectorAll('button')]
+            .find(button => button.textContent.includes(key)).click());
+
+        await click('orchestration.manage_workflow');
+        await click('orchestration.view_action');
+        await click('orchestration.back_to_list');
+        expect(container.querySelector('table')).not.toBeNull();
+        await click('orchestration.back_to_options');
+        await act(async () => resolveDetail({ status: 'success', data: { id: 'wf', name: 'Workflow', steps: [] } }));
+        expect(container.querySelector('table')).toBeNull();
+        expect(container.textContent).toContain('orchestration.manage_workflow');
+    });
+
     it('clicking the SPG import card renders the solution packages view (no blank page)', async () => {
         const errors = [];
         const spy = vi.spyOn(console, 'error').mockImplementation((...args) => errors.push(args));

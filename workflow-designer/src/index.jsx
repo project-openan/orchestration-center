@@ -57,7 +57,7 @@ export default function OrchestrationCenterPlugin() {
         <I18nextProvider i18n={i18n} defaultNS={PLUGIN_I18N_NAMESPACE}>
             <div className="h-full w-full relative z-10 visible animate-in">
                 <ErrorBoundary>
-                    <OrchestrationCenter isDark={isDark} mode={mode} />
+                    <OrchestrationCenter key={mode} isDark={isDark} mode={mode} />
                 </ErrorBoundary>
             </div>
         </I18nextProvider>
