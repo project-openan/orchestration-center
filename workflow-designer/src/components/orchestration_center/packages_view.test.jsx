@@ -85,6 +85,43 @@ describe('builder mode SPG import navigation', () => {
         expect(container.textContent).toContain('orchestration.manage_workflow');
     });
 
+    it('filters Manage Workflows by list binding and search without opening workflow details', async () => {
+        apiMocks.getWorkflow.mockResolvedValue({ status: 'success', data: [
+            { workflow_id: 'role', name: 'Role workflow', binding: 'role' },
+            { workflow_id: 'instance', name: 'Instance workflow', binding: 'instance' },
+            { workflow_id: 'legacy', name: 'Legacy workflow' },
+        ] });
+        await act(async () => root.render(<OrchestrationCenter isDark={false} mode="manage" />));
+        const select = container.querySelector('[aria-label="orchestration.bindingFilter"]');
+        const rows = () => container.querySelector('tbody').textContent;
+        const selectBinding = async value => act(async () => {
+            select.value = value;
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+
+        expect(select.value).toBe('all');
+        expect(container.querySelectorAll('tbody tr')).toHaveLength(3);
+        await selectBinding('role');
+        expect(rows()).toContain('Role workflow');
+        expect(container.querySelectorAll('tbody tr')).toHaveLength(1);
+        await selectBinding('instance');
+        expect(rows()).toContain('Instance workflow');
+        expect(rows()).toContain('Legacy workflow');
+        expect(container.querySelectorAll('tbody tr')).toHaveLength(2);
+
+        const search = container.querySelector('input[placeholder="orchestration.search"]');
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(search, 'legacy');
+            search.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        expect(rows()).toContain('Legacy workflow');
+        expect(container.querySelectorAll('tbody tr')).toHaveLength(1);
+        await selectBinding('role');
+        expect(container.querySelectorAll('tbody tr')).toHaveLength(0);
+        expect(container.textContent).toContain('orchestration.no_match_yet');
+        expect(apiMocks.getWorkflowById).not.toHaveBeenCalled();
+    });
+
     it('clicking the SPG import card renders the solution packages view (no blank page)', async () => {
         const errors = [];
         const spy = vi.spyOn(console, 'error').mockImplementation((...args) => errors.push(args));

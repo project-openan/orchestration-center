@@ -97,6 +97,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
     const [selectedId, setSelectedId] = useState(null);
     const [currentWf, setCurrentWf] = useState(null);
     const [searchTerm, setSearchTerm] = useState('');
+    const [bindingFilter, setBindingFilter] = useState('all');
     const homeView = mode === 'manage' ? 'browse' : 'welcome';
     const [activeView, setActiveView] = useState(homeView); // 'welcome' | 'browse' | 'detail' | 'ai' | 'editor' | 'packages'
     const [detailBackView, setDetailBackView] = useState(homeView);
@@ -250,6 +251,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                     tags: item.tags || [],
                     description: item.description,
                     source: item.source || 'unknown',
+                    binding: item.binding ?? 'instance',
                     created_at: item.created_at || null
                 }));
                 setWorkflows(data);
@@ -502,7 +504,11 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                     </div>
                 );
 
-            case 'browse':
+            case 'browse': {
+                const query = searchTerm.toLowerCase();
+                const visibleWorkflows = workflows.filter(workflow =>
+                    (bindingFilter === 'all' || workflow.binding === bindingFilter)
+                    && workflow.name.toLowerCase().includes(query));
                 return (
                     <div className="h-full flex flex-col animate-in fade-in duration-300">
                         <div className="shrink-0 px-6 py-4 border-b border-zinc-100 dark:border-zinc-800 flex items-center gap-3 flex-wrap">
@@ -513,7 +519,14 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                                     {t('orchestration.back_to_options')}
                                 </button>
                             )}
-                            <div className="relative ml-auto">
+                            <select aria-label={t('orchestration.bindingFilter')} value={bindingFilter}
+                                onChange={event => setBindingFilter(event.target.value)}
+                                className="ml-auto px-3 py-2 bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl text-xs font-bold">
+                                <option value="all">{t('orchestration.allBindings')}</option>
+                                <option value="role">{t('orchestration.roleMode')}</option>
+                                <option value="instance">{t('orchestration.instanceMode')}</option>
+                            </select>
+                            <div className="relative">
                                 <input
                                     type="text"
                                     placeholder={t('orchestration.search')}
@@ -523,7 +536,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                                 <Search className="absolute left-3 text-zinc-400" size={13} style={{ top: "50%", transform: "translateY(-50%)" }} />
                             </div>
                             <span className="px-2.5 py-1 rounded-full text-[10px] font-black bg-zinc-100 dark:bg-zinc-800 text-zinc-500">
-                                {workflows.length}
+                                {visibleWorkflows.length}
                             </span>
                         </div>
                         <div className="flex-1 overflow-y-auto custom-scrollbar px-6 py-4">
@@ -546,9 +559,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {workflows
-                                        .filter(wf => wf.name.toLowerCase().includes(searchTerm.toLowerCase()))
-                                        .map(wf => {
+                                    {visibleWorkflows.map(wf => {
                                             const src = wf.source || 'unknown';
                                             const SourceIcon = { graph_editor: Layout, ai_intent: MessageSquare, solution_package: Upload, template: Sparkles, unknown: Hash }[src] || Hash;
                                             const srcColor = { graph_editor: 'text-blue-500', ai_intent: 'text-purple-500', solution_package: 'text-amber-500', template: 'text-emerald-500', unknown: 'text-zinc-400' }[src] || 'text-zinc-400';
@@ -637,7 +648,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                                     <p className="text-xs font-bold uppercase tracking-widest">{t('orchestration.no_workflows')}</p>
                                 </div>
                             )}
-                            {workflows.length > 0 && workflows.filter(wf => wf.name.toLowerCase().includes(searchTerm.toLowerCase())).length === 0 && (
+                            {workflows.length > 0 && visibleWorkflows.length === 0 && (
                                 <div className="flex flex-col items-center justify-center py-16 text-zinc-400 dark:text-zinc-600">
                                     <Search size={28} className="mb-3 opacity-30" />
                                     <p className="text-xs font-bold uppercase tracking-widest">{t('orchestration.no_match_yet')}</p>
@@ -646,6 +657,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                         </div>
                     </div>
                 );
+            }
 
             case 'packages':
                 return (
