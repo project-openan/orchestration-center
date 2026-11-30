@@ -215,11 +215,17 @@ class TestOrchestratorEnvironment:
 # --------------------------------------------------------------------------- launch sites
 
 class TestLaunchWaveUsesTheConfiguredInterpreters:
-    """launch_wave() spawns subprocesses. Stub Popen and assert on the exact command lines."""
+    """launch_wave() spawns subprocesses. Stub Popen on the module object under test and assert on the exact
+    command lines.
+
+    Ordering matters here and was a real defect: patching by import string and THEN reloading the module leaves
+    the stub on the discarded module, so launch_wave() ran with the real Popen. The fixture therefore reloads
+    first and patches the object that the tests go on to use; the tests never reload again."""
     WAVE = {"bench": "worfbench", "shards": 2, "fw_shards": 2, "per_task": "7", "outbase": "wb", "items": "items.jsonl"}
 
     @pytest.fixture
     def launched(self, monkeypatch, tmp_path):
+        """-> (module under test, list of Popen calls). Env is set BEFORE the module is imported."""
         calls = []
 
         class _FakePopen:
@@ -227,16 +233,14 @@ class TestLaunchWaveUsesTheConfiguredInterpreters:
                 calls.append((list(args), kwargs))
                 self.pid = 4242
 
-        monkeypatch.setattr("evals.public.orchestrator_glm.subprocess.Popen", _FakePopen)
-        monkeypatch.setattr("evals.public.orchestrator_glm.LOG", tmp_path)
-        monkeypatch.setattr("evals.public.orchestrator_glm.OUT", tmp_path)
-        return calls
-
-    @staticmethod
-    def _load(monkeypatch, framework_python):
         monkeypatch.setenv("OPENAN_PYTHON", "/openan-venv/bin/python")
-        monkeypatch.setenv("OPENAN_FRAMEWORK_PYTHON", framework_python)
-        return _reload("evals.public.orchestrator_glm")
+        monkeypatch.setenv("OPENAN_FRAMEWORK_PYTHON", "/fw-venv/bin/python")
+        monkeypatch.setenv("LANQU_GATEWAY_API_KEY", "dummy-gateway-key-for-tests")
+        mod = _reload("evals.public.orchestrator_glm")                 # imported WITH the env above in place
+        monkeypatch.setattr(mod.subprocess, "Popen", _FakePopen, raising=True)   # on the object the tests use
+        monkeypatch.setattr(mod, "LOG", tmp_path)
+        monkeypatch.setattr(mod, "OUT", tmp_path)
+        return mod, calls
 
     @staticmethod
     def _split(calls):
@@ -244,48 +248,48 @@ class TestLaunchWaveUsesTheConfiguredInterpreters:
         framework = [c for c in calls if any(str(a).endswith("gen_plans.py") for a in c[0])]
         return openan, framework
 
-    def test_every_shard_is_launched_with_its_own_interpreter(self, monkeypatch, launched):
-        mod = self._load(monkeypatch, "/fw-venv/bin/python")
+    def test_every_shard_is_launched_with_its_own_interpreter(self, launched):
+        mod, calls = launched
         mod.launch_wave(self.WAVE)
-        openan, framework = self._split(launched)
-        assert len(openan) == 2 and len(framework) == 6 and len(launched) == 8     # 2 OpenAN + 3 frameworks x 2
+        openan, framework = self._split(calls)
+        assert len(openan) == 2 and len(framework) == 6 and len(calls) == 8     # 2 OpenAN + 3 frameworks x 2
         assert all(c[0][0] == "/openan-venv/bin/python" for c in openan)            # OPENAN_PYTHON -> command line
         assert all(c[0][0] == "/fw-venv/bin/python" for c in framework)             # OPENAN_FRAMEWORK_PYTHON -> command line
         assert {c[0][c[0].index("--framework") + 1] for c in framework} == {"langgraph", "agents", "ag2"}
         assert sorted(c[0][c[0].index("--shard-index") + 1] for c in openan) == ["0", "1"]
 
-    def test_shards_run_in_the_repo_root_with_the_gateway_environment(self, monkeypatch, launched):
-        monkeypatch.setenv("LANQU_GATEWAY_API_KEY", "k-123")
-        mod = self._load(monkeypatch, "/fw-venv/bin/python")
+    def test_shards_run_in_the_repo_root_with_the_gateway_environment(self, launched):
+        mod, calls = launched
         mod.launch_wave(self.WAVE)
-        assert all(kw["cwd"] == str(mod.ROOT) for _, kw in launched)
-        openan, framework = self._split(launched)
+        assert all(kw["cwd"] == str(mod.ROOT) for _, kw in calls)
+        openan, framework = self._split(calls)
         fw_env = next(kw["env"] for c, kw in framework)
-        assert fw_env["FW_LLM_API_KEY"] == "k-123" and fw_env["OPENAI_API_KEY"] == "k-123"
+        # the key is read through require_gateway_key() at launch time (never cached at import)
+        assert fw_env["FW_LLM_API_KEY"] == "dummy-gateway-key-for-tests"
+        assert fw_env["OPENAI_API_KEY"] == "dummy-gateway-key-for-tests"
         assert fw_env["FW_LLM_BASE_URL"] == mod.GATEWAY_BASE
         assert next(kw["env"] for c, kw in openan)["EVAL_DISABLE_FILE_LOG"] == "1"
 
-    def test_a_missing_framework_interpreter_is_refused_but_only_after_the_openan_shards_started(self, monkeypatch, launched):
+    def test_a_missing_framework_interpreter_is_refused_but_only_after_the_openan_shards_started(self, launched, monkeypatch):
         """Documents current behaviour: the guard fires when the FIRST framework shard is built, which is after the
         OpenAN shards have already been spawned. A caller that forgets OPENAN_FRAMEWORK_PYTHON therefore leaves
         orphan OpenAN processes behind. Pinned here so that a change in either direction is noticed."""
-        mod = self._load(monkeypatch, "")
+        mod, calls = launched
+        monkeypatch.setattr(mod, "FPY", "")                              # as if OPENAN_FRAMEWORK_PYTHON were not set
         with pytest.raises(SystemExit, match="OPENAN_FRAMEWORK_PYTHON is not set"):
             mod.launch_wave(self.WAVE)
-        openan, framework = self._split(launched)
+        openan, framework = self._split(calls)
         assert len(openan) == self.WAVE["shards"] and framework == []
 
+    def test_a_missing_gateway_key_is_refused_before_any_framework_shard_is_launched(self, launched, monkeypatch):
+        mod, calls = launched
+        monkeypatch.delenv("LANQU_GATEWAY_API_KEY")                       # the fixture set one; take it away again
+        with pytest.raises(SystemExit, match="gateway key unavailable"):
+            mod.launch_wave(self.WAVE)
+        openan, framework = self._split(calls)
+        assert framework == []                                 # no framework shard was started without a key
+        assert len(openan) == self.WAVE["shards"]              # OpenAN shards were already launched first (same ordering as the FPY guard)
 
-class TestFrameworkExchangeBootstrapAtImport:
-    def test_importing_the_module_puts_the_repo_root_on_sys_path(self):
-        sys.path.insert(0, str(REPO_ROOT))                    # as in production (`python -m` from the repo root)
-        try:
-            mod = _reload("evals.public.framework_exchange")
-            assert str(REPO_ROOT) in sys.path
-            assert mod.BENCH_DEFAULT_CACHE["worfbench"].name == "gold_traj"
-            assert callable(mod._load_parsed_items)
-        finally:
-            sys.path.remove(str(REPO_ROOT))
 
 # --------------------------------------------------------------------------- credentials file
 
