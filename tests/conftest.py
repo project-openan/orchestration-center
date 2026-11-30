@@ -32,12 +32,12 @@ def account_session(monkeypatch):
     Keep real middleware/session validation active. Authentication contract
     tests do not use this fixture and exercise their own account backend.
     """
-    import hashlib
     from types import SimpleNamespace
+    from orchestrate.server.access_password import hash_access_password
     from orchestrate.server import auth
 
     conf = {"persistence_mode": "file", "enable_https": "false",
-            "access_password": hashlib.sha256(b"SyntheticBusiness9!").hexdigest()}
+            "access_password": hash_access_password("SyntheticBusiness9!")}
     monkeypatch.setattr(auth, "get_conf", lambda: conf)
     monkeypatch.setattr(auth, "current_context", lambda: SimpleNamespace(has_users=False))
     monkeypatch.setattr(auth, "_session_store", auth._SessionStore())

@@ -12,6 +12,7 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from common.util.password_hash import FILE_HASH_PREFIX, verify_legacy_bcrypt, verify_password
+from orchestrate.server.access_password import upgrade_legacy_access_password
 
 
 class AccountLogin(BaseModel):
@@ -20,7 +21,12 @@ class AccountLogin(BaseModel):
 
 
 def verify_access_password(stored: str, plaintext: str) -> bool:
-    """Accept current file hashes and the documented legacy hash formats."""
+    """Accept current file hashes and the documented legacy hash formats.
+
+    A bare 64-hex value is the deprecated unsalted SHA-256 format (#206). It is
+    still accepted so existing deployments keep working; a successful login
+    rewrites it to ``v4:`` + bcrypt.
+    """
     if not stored:
         return False
     if stored.startswith(FILE_HASH_PREFIX):
@@ -37,9 +43,13 @@ def authenticate_account(username: str, password: str, *, conf: dict, storage) -
     else:
         # Verify the password before looking at the username, so a wrong
         # username costs the same as a wrong password (#205).
-        password_ok = verify_access_password(conf.get("access_password", ""), password)
+        stored = conf.get("access_password", "")
+        password_ok = verify_access_password(stored, password)
         if username == "admin" and password_ok:
             user = {"username": "admin", "role": "admin", "must_change_password": False}
+            # A deprecated unsalted SHA-256 value is rewritten to bcrypt now that
+            # the plaintext is known (#206); this never fails the login.
+            upgrade_legacy_access_password(stored, password)
         else:
             user = None
     if user is None:

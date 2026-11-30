@@ -34,6 +34,7 @@ from common.util.config_util import get_conf
 from common.util.persistence_mode import validate_storage_mode
 from orchestrate.core.psop_vector_index import validate_retrieval_config
 from orchestrate.persistence import build_context, configure_context, current_context
+from orchestrate.server import credential_revision
 from orchestrate.server.frontend_support_server import app
 from orchestrate.server.security_preflight import SecurityPreflightError, security_preflight, initial_admin_password
 
@@ -214,6 +215,9 @@ def main():
         sys.exit(str(e))
     storage = initialize_storage(server_config)
     atexit.register(storage.close)
+    # Durable jobs created before this point may still carry the pre-#206
+    # credential revision; record when this release first started (once).
+    credential_revision.ensure_epoch(storage.documents)
     if not is_enable_https:
         uvicorn.run(app, host=server_config.get('ip', "127.0.0.1"), port=int(server_config.get('port', 5001)),
                     forwarded_allow_ips=server_config.get(FORWARDED_ALLOW_IPS, "127.0.0.1"),

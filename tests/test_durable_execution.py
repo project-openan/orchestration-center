@@ -25,7 +25,7 @@ from orchestrate.core.persistence import WorkflowStorageError
 from orchestrate.persistence.documents import FileDocuments
 from orchestrate.persistence.errors import StorageConflictError, StorageUnavailableError, StorageValidationError
 from orchestrate.runtime.durable_runs import CursorExpired, JobRepository
-from orchestrate.server import durable_api
+from orchestrate.server import credential_revision, durable_api
 from orchestrate.server.auth import SessionIdentity
 from orchestrate.server.durable_api import RunCoordinator, run_router
 from orchestrate.server.external_auth import MachineIdentity
@@ -41,7 +41,7 @@ def request_spec(**overrides):
         resolution_request={},
         verified_caller_id="alice",
         agent_cards=[{"name": "Host"}],
-        identity={"credential_revision": hashlib.sha256(b"configured-hash").hexdigest()},
+        identity=credential_revision.snapshot(credential_revision.KIND_ACCESS_PASSWORD, "configured-hash"),
     )
     spec.update(overrides)
     return spec
@@ -441,7 +441,9 @@ def test_identity_snapshot_pins_the_provider_mode_and_bearer_revision(monkeypatc
     snapshot = durable_api._identity_snapshot(request)
     assert snapshot["principal"] == "machine:api-client"
     assert snapshot["provider_mode"] == "bearer"
-    assert snapshot["credential_revision"] == hashlib.sha256(API_TOKEN.encode()).hexdigest()
+    assert snapshot["credential_revision"] == credential_revision.revision(
+        credential_revision.KIND_API_TOKEN, API_TOKEN)
+    assert snapshot["credential_revision_version"] == 2
     # Non-bearer providers freeze the mode only; there is no token revision to pin.
     monkeypatch.setattr(durable_api, "get_conf", lambda: {"external.auth.mode": "mtls"})
     snapshot = durable_api._identity_snapshot(request)
@@ -455,7 +457,9 @@ def test_identity_snapshot_ties_a_password_bound_user_to_the_configured_secret(m
     request.state.user_identity = SessionIdentity("alice", "user")
     snapshot = durable_api._identity_snapshot(request)
     assert snapshot["principal"] == "user:alice"
-    assert snapshot["credential_revision"] == hashlib.sha256(b"configured-hash").hexdigest()
+    assert snapshot["credential_revision"] == credential_revision.revision(
+        credential_revision.KIND_ACCESS_PASSWORD, "configured-hash")
+    assert snapshot["credential_revision_version"] == 2
     request.state.user_identity = SessionIdentity("alice", "user", subject_id="sub-1")
     snapshot = durable_api._identity_snapshot(request)
     assert "credential_revision" not in snapshot
@@ -1345,23 +1349,38 @@ def test_remove_history_job_requires_the_run_owner(tmp_path, monkeypatch):
 
 def test_frozen_user_revision_must_match_the_configured_password(monkeypatch):
     monkeypatch.setattr(durable_api, "get_conf", lambda: {"access_password": "configured-hash"})
-    identity = {"credential_revision": hashlib.sha256(b"configured-hash").hexdigest()}
+    identity = credential_revision.snapshot(credential_revision.KIND_ACCESS_PASSWORD, "configured-hash")
     assert durable_api.validate_frozen_identity(identity)
-    assert not durable_api.validate_frozen_identity({"credential_revision": "stale"})
+    assert not durable_api.validate_frozen_identity({"credential_revision": "stale", "credential_revision_version": 2})
+
+
+def test_legacy_revision_follows_the_upgrade_window(monkeypatch, tmp_path):
+    """Unversioned revisions from before #206: accepted only for jobs created before the epoch."""
+    docs = FileDocuments(tmp_path)
+    epoch = credential_revision.ensure_epoch(docs)
+    monkeypatch.setattr(durable_api, "current_context", lambda: SimpleNamespace(documents=docs))
+    monkeypatch.setattr(durable_api, "get_conf", lambda: {"access_password": "configured-hash"})
+    legacy = {"credential_revision": hashlib.sha256(b"configured-hash").hexdigest()}
+    assert durable_api.validate_frozen_identity(legacy, epoch - 60)
+    assert not durable_api.validate_frozen_identity(legacy, epoch + 1)
+    assert not durable_api.validate_frozen_identity(legacy)
+    monkeypatch.setattr(docs, "now", lambda: epoch + credential_revision.LEGACY_MAX_AGE_SECONDS + 1)
+    with pytest.raises(credential_revision.LegacyCredentialRevisionExpired):
+        durable_api.validate_frozen_identity(legacy, epoch - 60)
 
 
 def test_frozen_machine_identity_binds_mode_and_current_token(monkeypatch):
     monkeypatch.setattr(durable_api, "get_conf", lambda: {
         "external.auth.mode": "bearer", "external.auth.token_env": "GAP_TEST_TOKEN"})
     monkeypatch.setenv("GAP_TEST_TOKEN", API_TOKEN)
-    revision = hashlib.sha256(API_TOKEN.encode()).hexdigest()
+    revision = credential_revision.snapshot(credential_revision.KIND_API_TOKEN, API_TOKEN)
     assert durable_api.validate_frozen_identity(
-        {"principal": "machine:api-client", "provider_mode": "bearer", "credential_revision": revision})
+        {"principal": "machine:api-client", "provider_mode": "bearer", **revision})
     monkeypatch.setenv("GAP_TEST_TOKEN", "rotated-" + "x" * 34)  # token rotation keeps >= 32 chars
     assert not durable_api.validate_frozen_identity(
-        {"principal": "machine:api-client", "provider_mode": "bearer", "credential_revision": revision})
+        {"principal": "machine:api-client", "provider_mode": "bearer", **revision})
     assert not durable_api.validate_frozen_identity(
-        {"principal": "machine:api-client", "provider_mode": "mtls", "credential_revision": revision})
+        {"principal": "machine:api-client", "provider_mode": "mtls", **revision})
 
 
 def test_frozen_subject_identity_defers_to_session_authority(monkeypatch):

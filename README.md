@@ -201,6 +201,7 @@ Before `docker compose up -d --build`:
 1. Create `openan-net` if it does not exist: `docker network create openan-net`.
 2. Supply `ORCH_ACCESS_PASSWORD` (the hash printed by `generate_access_password.py`) through a
    protected deployment environment. Never put a password/hash in an image or commit a real `.env`.
+   The value contains `$`; in a Compose `.env` file or YAML write each `$` as `$$`.
 3. Prepare `etc/config/models.yaml` and its named environment secrets; set `LLM_CONFIG_HOST_FILE`
    if using a different host file. Configure the registry's independent access Token where required.
 4. Review every environment default, port binding and volume permission before exposing the stack.
@@ -393,7 +394,7 @@ For anything beyond the local demo, do not reuse these defaults:
 
 | Config Key | Description | Default |
 |------------|-------------|---------|
-| `access_password` | Versioned password hash (legacy SHA-256 supported) for file mode. Empty means account authentication is unconfigured, not disabled; default startup refuses it on HTTP and HTTPS — see [Fail-closed startup](#fail-closed-startup). | empty (unconfigured) |
+| `access_password` | `v4:` bcrypt password hash for file mode, printed by `generate_access_password.py` (a bare SHA-256 value is deprecated: refused on a new deployment, rewritten to bcrypt after login on an existing one). Empty means account authentication is unconfigured, not disabled; default startup refuses it on HTTP and HTTPS — see [Fail-closed startup](#fail-closed-startup). | empty (unconfigured) |
 | `access_token_ttl` | Session token lifetime in seconds. | `43200` (12h) |
 | `persistence_mode` | `postgresql` or `mysql` enables database-backed user management; `file` uses config-based auth. | `file` |
 

@@ -349,13 +349,13 @@ The internal API (`/rest/v1/orchestrate/*`) supports token-based authentication 
 - **is_auth_enabled()**: Checks `persistence_mode` -- PostgreSQL/MySQL mode queries `has_any_user()`, file mode checks `access_password` config
 
 **File mode (`persistence_mode=file`)**:
-- **Configuration**: Set `access_password` (SHA-256 hash) and `access_token_ttl` in `etc/conf/server.conf`
+- **Configuration**: Set `access_password` (`v4:` + bcrypt, printed by `generate_access_password.py`) and `access_token_ttl` in `etc/conf/server.conf`
 - Single `admin` user with password from config, no registration or user management
 - Account storage does not fall back on database failure; unavailable authentication fails closed.
 
 **Common to both modes**:
 - **Token delivery**: internal APIs accept an HttpOnly, SameSite=Lax cookie or Bearer header. Secure follows `public_scheme` or the trusted public request scheme, not backend TLS alone. EventSource uses the cookie. Public `/api/v1/*` requires an explicit Bearer from `POST /api/v1/auth/token`; cookies and URL tokens do not authenticate it.
-- **Password hashing**: the frontend sends the plaintext password over TLS; the backend hashes it (per-user salt in DB mode, or against the configured SHA-256 in file mode)
+- **Password hashing**: the frontend sends the plaintext password over TLS; the backend hashes it (per-user salt in DB mode, or against the configured `v4:` bcrypt value in file mode). A bare SHA-256 value is deprecated: `security_preflight` refuses it on a new deployment (no state in the data directory) unless `ORCH_ALLOW_LEGACY_ACCESS_PASSWORD=1`, warns on an existing one, and `orchestrate/server/access_password.py` rewrites it to bcrypt after a successful login. Durable jobs freeze a version-2 credential revision (`orchestrate/server/credential_revision.py`); unversioned revisions are accepted only for jobs created before the persisted `credential_revision_epoch`, for at most 30 days.
 - **Required**: no anonymous mode, loopback exemption or TESTING bypass. Missing account configuration rejects startup; runtime unavailability returns 503. Password changes, deletion and logout revoke sessions; API tokens have the same TTL.
 
 ### 6.2 TLS/HTTPS Configuration

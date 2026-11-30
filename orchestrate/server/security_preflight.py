@@ -38,6 +38,22 @@ PLAINTEXT_WARNING = (
     "password and the session token are readable on the wire."
 )
 
+LEGACY_ACCESS_PASSWORD_REFUSAL = (
+    "Refusing to start: access_password uses the deprecated unsalted SHA-256 format, which a new "
+    "deployment does not accept. Run 'python generate_access_password.py' and set the value it prints "
+    "(it starts with 'v4:') in etc/conf/server.conf or ORCH_ACCESS_PASSWORD."
+)
+LEGACY_ACCESS_PASSWORD_WARNING = (
+    "access_password uses the deprecated unsalted SHA-256 format. It is still accepted for this existing "
+    "deployment and will be rewritten to bcrypt on the next successful login; or replace it now with the "
+    "output of 'python generate_access_password.py'."
+)
+LEGACY_ACCESS_PASSWORD_ALLOWED_WARNING = (
+    "access_password uses the deprecated unsalted SHA-256 format and ORCH_ALLOW_LEGACY_ACCESS_PASSWORD=1 "
+    "allows it. Replace it with the output of 'python generate_access_password.py'."
+)
+
+
 class SecurityPreflightError(RuntimeError):
     """Raised when the deployment would start with no authentication at all."""
 
@@ -138,8 +154,33 @@ def security_preflight(conf: dict) -> PreflightResult:
 
     if external_ready and (credential or mtls):
         warnings = () if https_enabled else (PLAINTEXT_WARNING,)
+        warnings += _legacy_access_password_policy(conf)
         return PreflightResult(https_enabled, credential, warnings)
     raise SecurityPreflightError(_refusal_message(conf, mode, external_ready))
+
+
+def _legacy_access_password_policy(conf: dict) -> Tuple[str, ...]:
+    """Refuse a deprecated SHA-256 access_password on a new deployment (#206).
+
+    Only file mode reads access_password. A new deployment is recognised from
+    the data directory (no state a server writes on its first start), never
+    from a stored copy of an earlier password. An existing deployment starts
+    with a warning so the next successful login can rewrite the value.
+    """
+    from common.util.persistence_mode import is_db_mode
+    from orchestrate.server.access_password import (
+        ALLOW_LEGACY_ENV,
+        deployment_has_state,
+        is_legacy_access_password,
+    )
+
+    if is_db_mode(conf) or not is_legacy_access_password(conf.get("access_password", "")):
+        return ()
+    if os.environ.get(ALLOW_LEGACY_ENV) == "1":
+        return (LEGACY_ACCESS_PASSWORD_ALLOWED_WARNING,)
+    if not deployment_has_state(conf):
+        raise SecurityPreflightError(LEGACY_ACCESS_PASSWORD_REFUSAL)
+    return (LEGACY_ACCESS_PASSWORD_WARNING,)
 
 
 def _refusal_message(conf: dict, mode: str, external_ready: bool) -> str:
@@ -156,7 +197,7 @@ def _refusal_message(conf: dict, mode: str, external_ready: bool) -> str:
         guidance = ("Check database connectivity and existing users. For an empty user store, set "
                     f"{ADMIN_INITIAL_PASSWORD_ENV} or admin_initial_password_file for first boot.")
     else:
-        guidance = ("Set access_password using 'python generate_access_password.py', "
-                    "or supply its password hash through ORCH_ACCESS_PASSWORD.")
+        guidance = ("Set access_password to the value printed by 'python generate_access_password.py', "
+                    "or supply that value through ORCH_ACCESS_PASSWORD.")
     return ("Refusing to start: account authentication is not configured. " + guidance +
             " HTTP, HTTPS and loopback access use the same account login.")
