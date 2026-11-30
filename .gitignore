@@ -49,3 +49,7 @@ workflow-designer/dist-plugin/
 reviews
 .env.database-*
 etc/conf/db/*.json
+
+evals/output/
+# default benchmark cache dir (third-party data, never committed); see evals/README.md
+evals/cache/
