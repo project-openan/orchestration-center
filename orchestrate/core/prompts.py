@@ -20,7 +20,7 @@
 WORKFLOW_BINDING_RULES = """
 Use the supplied capability descriptions to match each concrete action and its target. Select
 one listed skill token for each matched task with agent="catalog" and skill set to that token.
-Use agent="unmatched" for an action without suitable capability. Do not invent a matching skill.
+Every output task must use a listed skill token. Do not emit unbound tasks or invent a matching skill.
 Omit binding, role_version, catalog_version, task_id and status. Preserve authorization and approval
 requirements.
 """

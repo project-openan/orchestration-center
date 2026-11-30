@@ -20,12 +20,13 @@
 import json
 from contextlib import nullcontext
 
+from pydantic import ValidationError
 from workflow_engine.core.models import Workflow
 from workflow_engine.core.workflow_validator import find_workflow_errors
 
 from common.llm import get_llm_instance
 from common.util.json_utils import parse_llm_json_response
-from orchestrate.core.model.psop import PSOP
+from orchestrate.core.model.psop import PSOP, StepType, Task
 from orchestrate.core.prompts import WORKFLOW_BINDING_RULES, build_psop_generation_prompt
 from orchestrate.core.role_generation import (
     RoleGenerationError, RoleGenerationServiceError, generation_context, generation_stage,
@@ -41,6 +42,7 @@ _SERVER_WORKFLOW_FIELDS = {
     "id", "created_at", "related_preflow", "user_intent", "source", "creator",
     "catalog_version",
 }
+_SERVER_TASK_IDENTITY_FIELDS = {"binding", "role_version", "binding_group", "task_id"}
 
 
 class PsopGenerator:
@@ -55,7 +57,10 @@ class PsopGenerator:
             workflow = self._plan_workflow(
                 preflow.steps_md, agent_cards or [], context,
                 input_heading="SOP steps", input_name="SOP",
-                rules="Preserve all source actions and their dependencies. Do not invent actions or skip an unsupported step.",
+                rules=("Plan a coherent workflow for as much of the source procedure as the supplied skills can perform. "
+                       "Choose the supported actions and compose a complete graph for that scope. "
+                       "Leave unsupported source actions out of the output and plan the flow using the available skills. "
+                       "Keep transitions and context references consistent with the selected actions."),
             )
         workflow.name = preflow.name
         workflow.related_preflow = preflow.id
@@ -112,6 +117,11 @@ class PsopGenerator:
         schema = PSOP.model_json_schema()
         for key in _SERVER_WORKFLOW_FIELDS:
             schema["properties"].pop(key, None)
+        for key in _SERVER_TASK_IDENTITY_FIELDS | {"status"}:
+            schema["$defs"][Task.__name__]["properties"].pop(key, None)
+        if context:
+            schema["$defs"][StepType.__name__]["enum"].remove(StepType.SELF_LOOP.value)
+            rules += " Role steps use AllSuccess or AnySuccess. SelfLoop is reserved for work performed by the Host."
         prompt = build_psop_generation_prompt(
             text, json.dumps(catalog, ensure_ascii=False), json.dumps(schema),
             input_heading=input_heading, input_name=input_name,
@@ -136,19 +146,23 @@ class PsopGenerator:
                         step.layer = 0
                 if any(not step.subtasks for step in workflow.steps):
                     raise WorkflowGeneratorError("Generated steps must contain at least one task")
-                elif any((task.agent, task.skill) not in references
-                         for step in workflow.steps for task in step.subtasks):
-                    message = "One or more workflow actions have no matching catalog skill"
+                invalid = [step.name for step in workflow.steps if any(
+                    (task.agent, task.skill) not in references for task in step.subtasks
+                )]
+                if invalid:
+                    message = f"Invalid catalog skill reference in: {', '.join(invalid[:4])}. Use only listed skill tokens."
                     if context:
                         raise RoleGenerationError("INVALID_ROLE_SKILL", message)
                     raise WorkflowGeneratorError(message)
                 for step in workflow.steps:
+                    if context and step.type == StepType.SELF_LOOP:
+                        raise WorkflowGeneratorError(f"Role step '{step.name}' uses unsupported step type SelfLoop")
                     for task in step.subtasks:
                         task.binding = "role" if context else "instance"
                         task.agent, task.skill, task.role_version = references[task.agent, task.skill]
                 errors = find_workflow_errors(Workflow.from_dict(workflow.model_dump(mode="json")))
                 if errors:
-                    raise ValueError("; ".join(errors))
+                    raise WorkflowGeneratorError(f"Invalid workflow graph: {'; '.join(errors[:3])}")
                 if context:
                     workflow.catalog_version = context.catalog_version
                     workflow = validate_generated_role_workflow(workflow, context)
@@ -160,24 +174,29 @@ class PsopGenerator:
                     if context:
                         if isinstance(error, RoleGenerationError):
                             raise
+                        detail = str(error) if isinstance(error, WorkflowGeneratorError) else "Model returned an invalid Role workflow"
                         raise RoleGenerationError(
-                            "INVALID_GENERATED_WORKFLOW", "Model returned an invalid Role workflow",
+                            "INVALID_GENERATED_WORKFLOW", detail,
                         ) from error
                     raise WorkflowGeneratorError(f"Planning failed: {error}") from error
                 prompt = f"{base_prompt}\nCorrect the previous PSOP: {error}"
 
     @staticmethod
     def _validate_draft(draft) -> PSOP:
-        identity = {"binding", "role_version", "binding_group", "task_id"}
         if draft.get("catalog_version") is not None:
             raise RoleGenerationError("CATALOG_VERSION_UNAVAILABLE", "Model returned a catalog version")
-        if identity.intersection(draft):
-            raise ValueError("Binding fields are reserved for the server")
+        if _SERVER_TASK_IDENTITY_FIELDS.intersection(draft):
+            raise WorkflowGeneratorError("Binding fields are reserved for the server")
         for step in draft.get("steps", []):
-            if identity.intersection(step):
-                raise ValueError("Binding fields are reserved for the server")
+            if _SERVER_TASK_IDENTITY_FIELDS.intersection(step):
+                raise WorkflowGeneratorError("Binding fields are reserved for the server")
             for task in step.get("subtasks", []):
-                if identity.intersection(task) or task.get("status", "pending") != "pending":
-                    raise ValueError("The model returned server-owned binding or status fields")
-        return PSOP.model_validate({key: value for key, value in draft.items()
-                                               if key not in _SERVER_WORKFLOW_FIELDS})
+                if _SERVER_TASK_IDENTITY_FIELDS.intersection(task) or task.get("status", "pending") != "pending":
+                    raise WorkflowGeneratorError("The model returned server-owned binding or status fields")
+        try:
+            return PSOP.model_validate({key: value for key, value in draft.items()
+                                        if key not in _SERVER_WORKFLOW_FIELDS})
+        except ValidationError as error:
+            issues = error.errors(include_url=False, include_context=False, include_input=False)
+            fields = "; ".join(f"{'.'.join(map(str, issue['loc']))}: {issue['msg']}" for issue in issues[:3])
+            raise WorkflowGeneratorError(f"Invalid workflow fields: {fields}") from error
