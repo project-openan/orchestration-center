@@ -1,11 +1,12 @@
-﻿# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
 # All Rights Reserved.
 #
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from workflow_engine import A2AStreamEvent
@@ -220,3 +221,315 @@ def test_orchestration_does_not_load_sample_credentials_implicitly(monkeypatch):
     engine = OrchestrationEngine([], target_agent="Host Agent")
     assert engine._cred_path is None
     assert engine._ssl_verify is True
+
+
+# ===========================================================================
+# SDK boundary hardening: credentials wiring, host resolution failures,
+# role-dispatch defense in depth, and malformed transport streams.
+# ===========================================================================
+
+from pydantic import ValidationError  # noqa: E402
+from pydantic_core import InitErrorDetails  # noqa: E402
+
+from orchestrate.core.catalog_gate import has_role_tasks  # noqa: E402
+from orchestrate.persistence.errors import RoleReferenceError  # noqa: E402
+from orchestrate.runtime.instance_projection import ResolutionError  # noqa: E402
+
+
+def _role_psop():
+    return PSOP.model_validate({
+        "id": "role-flow", "name": "Role Flow", "catalog_version": "catalog-1",
+        "steps": [{"name": "s1", "subtasks": [
+            {"agent": "worker", "description": "diagnose", "skill": "diagnose",
+             "binding": "role", "role_version": "1"},
+        ]}],
+    })
+
+
+def _fake_resolution_snapshot(psop_model):
+    """Minimal execution-plan snapshot with the fields the dispatch path reads."""
+    binding = SimpleNamespace(
+        task_id="t1", model_dump=lambda mode=None: {"task_id": "t1"},
+    )
+    scope = SimpleNamespace(tenant="t", site="s", business_object="b")
+    return SimpleNamespace(
+        execution_id="exec-1",
+        catalog_version="catalog-1",
+        config_version="config-1",
+        policy_version="policy-1",
+        bindings=[binding],
+        cards=[SimpleNamespace(fingerprint="fp-1", instance_id="inst-1")],
+        template_fingerprint="template-fp",
+        fingerprint="snapshot-fp",
+        context=SimpleNamespace(scope=scope),
+        model_dump=lambda mode=None: {"snapshot": True},
+        execution_psop=psop_model,
+    )
+
+
+def _bare_engine(monkeypatch, cards=None):
+    engine = OrchestrationEngine.__new__(OrchestrationEngine)
+    engine._select_template = False
+    engine.lang = "zh"
+    engine._agent_cards = cards if cards is not None else [SimpleNamespace(name="Host Agent")]
+    engine._target_agent = "Host Agent"
+    monkeypatch.setattr(SharedHandlers, "retrieval", lambda: _EmptyRetrieval())
+    return engine
+
+
+def test_configured_credentials_file_must_exist(monkeypatch, tmp_path):
+    monkeypatch.setattr("common.util.config_util.get_conf", lambda: {})
+    monkeypatch.setenv("ORCH_AGENT_CREDENTIALS_FILE", str(tmp_path / "never-exists.json"))
+
+    with pytest.raises(ValueError, match="Configured agent credentials file does not exist"):
+        OrchestrationEngine([], target_agent="Host Agent")
+
+
+def test_relative_credentials_paths_resolve_against_the_project_root(monkeypatch):
+    monkeypatch.setattr("common.util.config_util.get_conf", lambda: {})
+    monkeypatch.setenv("ORCH_AGENT_CREDENTIALS_FILE", "tests/conftest.py")
+
+    engine = OrchestrationEngine([], target_agent="Host Agent")
+
+    assert Path(engine._cred_path).parts[-2:] == ("tests", "conftest.py")
+    assert Path(engine._cred_path).is_absolute()
+
+
+def test_empty_host_name_resolves_to_no_card_and_fails_dispatch(monkeypatch):
+    monkeypatch.setattr(
+        "common.util.config_util.get_conf",
+        lambda: {"workflow_host_agent_name": ""},
+    )
+    engine = OrchestrationEngine([SimpleNamespace(name="Host Agent")])
+
+    assert engine._find_target_card() is None
+    with pytest.raises(ResolutionError, match="HOST_AGENT_NOT_FOUND"):
+        engine._get_engine_client()
+
+
+def test_unknown_host_agent_is_reported_as_resolution_error(monkeypatch):
+    engine = _bare_engine(monkeypatch)
+    engine._target_agent = "Ghost Host"
+
+    with pytest.raises(ResolutionError, match="HOST_AGENT_NOT_FOUND"):
+        engine._get_engine_client("Ghost Host")
+
+
+@pytest.mark.asyncio
+async def test_invalid_frozen_snapshot_yields_envelope_schema_error(monkeypatch):
+    role_psop = _role_psop()
+    assert has_role_tasks(role_psop)
+    engine = _bare_engine(monkeypatch)
+
+    invalid_snapshot = ValidationError.from_exception_data(
+        "ResolutionSnapshot",
+        [InitErrorDetails(type="missing", loc=("bindings",), input={})],
+    )
+
+    def broken_resolution(*args, **kwargs):
+        raise invalid_snapshot
+
+    monkeypatch.setattr(
+        "orchestrate.runtime.exec_engine.resolve_execution_plan", broken_resolution
+    )
+
+    events = [event async for event in engine.events("diagnose", psop=role_psop)]
+
+    assert events[-1]["type"] == "error"
+    # DispatchValidationError carries its own wire code; the envelope-schema
+    # rejection reason is preserved in the message.
+    assert events[-1]["data"]["code"] == "INSTANCE_SNAPSHOT_MISMATCH"
+    assert "Invalid frozen execution snapshot" in events[-1]["data"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_role_reference_failure_yields_structured_error_event(monkeypatch):
+    role_psop = _role_psop()
+    engine = _bare_engine(monkeypatch)
+
+    def failing_resolution(*args, **kwargs):
+        raise RoleReferenceError("ROLE_INSTANCE_NOT_FOUND")
+
+    monkeypatch.setattr(
+        "orchestrate.runtime.exec_engine.resolve_execution_plan", failing_resolution
+    )
+
+    events = [event async for event in engine.events("diagnose", psop=role_psop)]
+
+    assert events[-1]["type"] == "error"
+    # The structured code prefix survives into the event payload.
+    assert events[-1]["data"]["code"] == "ROLE_INSTANCE_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_unresolved_role_workflows_never_reach_transport(monkeypatch):
+    role_psop = _role_psop()
+    engine = _bare_engine(monkeypatch)
+
+    class _ForbiddenClient:
+        async def stream_message(self, agent_name, content):
+            raise AssertionError("unresolved role workflow must not reach transport")
+            yield  # pragma: no cover
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(
+        "orchestrate.runtime.exec_engine.resolve_execution_plan",
+        lambda *args, **kwargs: _fake_resolution_snapshot(role_psop.model_copy(deep=True)),
+    )
+    monkeypatch.setattr(
+        engine, "_get_engine_client", lambda target=None: _ForbiddenClient()
+    )
+
+    with pytest.raises(ValueError, match="ROLE_EXECUTION_NOT_ENABLED"):
+        [event async for event in engine.events("diagnose", psop=role_psop)]
+
+
+@pytest.mark.asyncio
+async def test_dispatch_survives_a_failed_psop_revision(monkeypatch):
+    client = _PublicWorkflowClient()
+    engine = _bare_engine(monkeypatch)
+    psop = PSOP.model_validate({
+        "id": "plain-flow", "name": "Plain Flow",
+        "steps": [{"name": "s1", "subtasks": [
+            {"agent": "Host Agent", "description": "diagnose", "skill": "diagnose"},
+        ]}],
+    })
+    monkeypatch.setattr(
+        "orchestrate.runtime.exec_engine.psop_revision",
+        lambda psop_model: (_ for _ in ()).throw(RuntimeError("revision store down")),
+    )
+    monkeypatch.setattr(engine, "_get_engine_client", lambda target=None: client)
+
+    events = [event async for event in engine.events("diagnose", psop=psop)]
+
+    assert all(event["type"] != "error" for event in events)
+    metadata = client.sent[0][1].metadata
+    # Dispatch proceeds without the revision key instead of failing the run.
+    assert metadata["__orch_psop_id__"] == "plain-flow"
+    assert metadata.get("__orch_psop__")
+    assert "psop_revision" not in metadata
+    assert client.closed
+
+
+@pytest.mark.asyncio
+async def test_dispatch_guard_freezes_the_outbound_envelope(monkeypatch):
+    client = _PublicWorkflowClient()
+    engine = _bare_engine(monkeypatch)
+    psop = PSOP.model_validate({
+        "id": "plain-flow", "name": "Plain Flow",
+        "steps": [{"name": "s1", "subtasks": [
+            {"agent": "Host Agent", "description": "diagnose", "skill": "diagnose"},
+        ]}],
+    })
+    monkeypatch.setattr(engine, "_get_engine_client", lambda target=None: client)
+    guard = AsyncMock()
+
+    events = [event async for event in engine.events(
+        "diagnose", psop=psop, dispatch_guard=guard)]
+
+    guard.assert_awaited_once()
+    envelope = guard.await_args.args[0]
+    assert envelope["target_agent"] == "Host Agent"
+    assert envelope["psop"]["id"] == "plain-flow"
+    assert envelope["resolution_snapshot"] is None
+    assert envelope["metadata"]["__orch_psop_id__"] == "plain-flow"
+
+
+@pytest.mark.asyncio
+async def test_transport_observer_receives_each_remote_task_update(monkeypatch):
+    client = _PublicWorkflowClient()
+    engine = _bare_engine(monkeypatch)
+    monkeypatch.setattr(engine, "_get_engine_client", lambda target=None: client)
+    observer = AsyncMock()
+
+    events = [event async for event in engine.events(
+        "diagnose", transport_observer=observer)]
+
+    observer.assert_awaited_once_with({
+        "task_id": "task-1",
+        "context_id": "context-1",
+        "task_state": "TASK_STATE_WORKING",
+    })
+    assert events
+
+
+@pytest.mark.asyncio
+async def test_undecodable_sdk_events_are_skipped(monkeypatch):
+    class _GarbageClient(_PublicWorkflowClient):
+        async def stream_message(self, agent_name, content):
+            yield A2AStreamEvent(
+                event_type="status_update",
+                task_id="task-1",
+                context_id="context-1",
+                task_state="TASK_STATE_WORKING",
+                metadata={"__sdk_event__": "{not json"},
+            )
+            yield A2AStreamEvent(
+                event_type="status_update",
+                task_id="task-1",
+                context_id="context-1",
+                task_state="TASK_STATE_COMPLETED",
+                metadata={},
+            )
+
+    engine = _bare_engine(monkeypatch)
+    monkeypatch.setattr(engine, "_get_engine_client", lambda target=None: _GarbageClient())
+
+    events = [event async for event in engine.events("diagnose")]
+
+    assert events[-1]["type"] == "complete"
+    assert not any(event.get("type") == "{not json" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_transport_failure_yields_unknown_outcome_error(monkeypatch):
+    class _BrokenClient(_PublicWorkflowClient):
+        async def stream_message(self, agent_name, content):
+            raise RuntimeError("transport broke")
+            yield  # pragma: no cover
+
+    engine = _bare_engine(monkeypatch)
+    monkeypatch.setattr(engine, "_get_engine_client", lambda target=None: _BrokenClient())
+
+    events = [event async for event in engine.events("diagnose")]
+
+    assert events[-1]["type"] == "error"
+    assert events[-1]["data"]["error"] == "transport broke"
+    assert events[-1]["data"]["dispatch_outcome"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_host_agent_not_found_yields_error_event_during_stream(monkeypatch):
+    engine = _bare_engine(monkeypatch)
+    engine._target_agent = "Ghost Host"
+
+    events = [event async for event in engine.events("diagnose")]
+
+    assert events[-1]["type"] == "error"
+    assert events[-1]["data"]["code"] == "HOST_AGENT_NOT_FOUND"
+
+
+def test_psop_update_shaping_applies_known_and_unknown_statuses():
+    engine = OrchestrationEngine.__new__(OrchestrationEngine)
+    psop = PSOP.model_validate({
+        "id": "plain-flow", "name": "Plain Flow",
+        "steps": [{"name": "s1", "subtasks": [
+            {"agent": "Host Agent", "description": "diagnose", "skill": "diagnose"},
+        ]}],
+    })
+
+    running = list(engine._shape_psop_update(
+        {"type": "task_status_changed", "data": {"step": "s1", "subtask_index": 0, "status": "running"}},
+        psop,
+    ))
+    assert running[0]["type"] == "psop_update"
+    assert psop.steps[0].subtasks[0].status.value == "running"
+    assert running[1]["data"]["step"] == "s1"
+
+    unknown = list(engine._shape_psop_update(
+        {"type": "task_status_changed", "data": {"step": "s1", "subtask_index": 0, "status": "bogus"}},
+        psop,
+    ))
+    assert psop.steps[0].subtasks[0].status.value == "pending"
