@@ -53,3 +53,119 @@ def test_yaml_opt_in_and_multimodal_payload(tmp_path):
     ]
     client.ask_llm("Still text")
     assert received["messages"][0]["content"] == "Still text"
+
+
+# ===========================================================================
+# Visual SPG intake contracts: budget guards, chapter resolution and model
+# failure handling wrap every garbage input into a stable error type.
+# ===========================================================================
+
+from types import SimpleNamespace  # noqa: E402
+
+import pytest  # noqa: E402
+
+from orchestrate.solution_package.vision_generation import (  # noqa: E402
+    ChapterNotFoundError,
+    PDFParsingError,
+    parse_visual_chapter,
+    vision_profile,
+)
+
+
+def _flow_pdf(tmp_path, page_count=2, toc=None, text=None):
+    source = tmp_path / "spg.pdf"
+    with fitz.open() as pdf:
+        for index in range(page_count):
+            page = pdf.new_page()
+            if text:
+                page.insert_text((30, 30), text)
+            else:
+                page.insert_text((30, 30), f"Page {index + 1} of the flow")
+        pdf.set_toc(toc or [[1, "5. Interaction Flow", 1]])
+        pdf.save(source)
+    return source
+
+
+def test_vision_profile_hashes_only_image_capable_chat_models(monkeypatch):
+    monkeypatch.setattr(
+        "orchestrate.solution_package.vision_generation.get_model_config",
+        lambda capability: SimpleNamespace(
+            model="synthetic", url="https://example.invalid/chat",
+            body={"temperature": 0}, input_modalities=["text", "image"],
+        ),
+    )
+    profile = vision_profile()
+    assert profile is not None and len(profile) == 64
+
+    monkeypatch.setattr(
+        "orchestrate.solution_package.vision_generation.get_model_config",
+        lambda capability: SimpleNamespace(
+            model="synthetic", url="https://example.invalid/chat",
+            body={}, input_modalities=["text"],
+        ),
+    )
+    assert vision_profile() is None
+
+
+def test_vision_parse_rejects_documents_beyond_the_page_budget(tmp_path):
+    source = _flow_pdf(tmp_path, page_count=81)  # MAX_PDF_PAGES + 1
+
+    with pytest.raises(PDFParsingError, match="expects 1"):
+        parse_visual_chapter(source)
+
+
+def test_vision_parse_reports_a_missing_flow_chapter(tmp_path):
+    source = _flow_pdf(tmp_path, toc=[[1, "1. Overview", 1]])
+
+    with pytest.raises(ChapterNotFoundError, match="SPG chapter not found"):
+        parse_visual_chapter(source)
+
+
+def test_vision_parse_rejects_flow_sections_beyond_the_image_budget(tmp_path):
+    source = _flow_pdf(
+        tmp_path,
+        page_count=12,
+        toc=[[1, "5. Interaction Flow", 1], [1, "9. Next Chapter", 10]],
+    )
+
+    with pytest.raises(PDFParsingError, match="at most 8 pages"):
+        parse_visual_chapter(source)
+
+
+def test_vision_parse_rejects_documents_over_the_text_budget(tmp_path):
+    source = tmp_path / "spg.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        # Tiny font keeps the lines inside the page box while the extracted
+        # document text crosses the 240k character budget.
+        for line in range(40):
+            page.insert_text((2, 2 + line * 1.2), "word " * 2000, fontsize=0.5)
+        pdf.set_toc([[1, "5. Interaction Flow", 1]])
+        pdf.save(source)
+
+    with pytest.raises(PDFParsingError, match="text budget"):
+        parse_visual_chapter(source)
+
+
+def test_vision_parse_wraps_unreadable_files(tmp_path):
+    corrupt = tmp_path / "corrupt.pdf"
+    corrupt.write_bytes(b"%PDF-1.4 broken content")
+
+    with pytest.raises(PDFParsingError, match="Unable to read the SPG PDF"):
+        parse_visual_chapter(corrupt)
+
+
+def test_vision_parse_wraps_model_call_failures(tmp_path):
+    model = Mock()
+    model.ask_with_images.side_effect = RuntimeError("model unreachable")
+
+    with pytest.raises(PDFParsingError, match="Visual SPG model call failed"):
+        parse_visual_chapter(_flow_pdf(tmp_path), llm=model)
+
+
+def test_vision_parse_rejects_an_empty_model_answer(tmp_path):
+    model = Mock()
+    model.ask_with_images.return_value = "", "   "
+
+    with pytest.raises(PDFParsingError, match="returned no PreFlow"):
+        parse_visual_chapter(_flow_pdf(tmp_path), llm=model)

@@ -117,6 +117,7 @@ def test_compression_failure_is_non_fatal(monkeypatch, tmp_log_dir):
         if isinstance(sink, _Path):
             captured["compression"] = kwargs.get("compression")
             return original_add(sink, *args, **kwargs)
+
         return original_add(sink, *args, **kwargs)
 
     monkeypatch.setattr(logger_setup.logger, "add", capturing)
