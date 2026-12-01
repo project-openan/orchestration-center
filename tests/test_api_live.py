@@ -47,21 +47,11 @@ def mock_deps(account_session, monkeypatch):
 
     fake_retrieval = MagicMock(wraps=FakeRetrieval())
 
-    fake_psop_gen = MagicMock()
-    fake_psop_gen.generate.return_value = type("psop", (), {"id": "g-1", "model_dump": lambda: {}})()
-    fake_intent_gen = MagicMock()
-    fake_intent_gen.generate.return_value = type("psop", (), {"id": "g-2", "model_dump": lambda: {}})()
-    fake_parser = MagicMock()
-    fake_parser.parse_solution_package.return_value = "parsed text"
-
     with patch.object(app.state, 'semaphore', False, create=True), \
          patch('orchestrate.server.frontend_support_server.agent_cards_semaphore') as mock_sem, \
          patch('orchestrate.core.shared_handlers.SharedHandlers.save_psop', return_value=fake_save), \
          patch('orchestrate.core.shared_handlers.SharedHandlers.delete_psop', return_value=fake_delete), \
          patch('orchestrate.core.shared_handlers.SharedHandlers.retrieval', return_value=fake_retrieval), \
-         patch('orchestrate.server.frontend_support_server.PsopGenerator', return_value=fake_psop_gen), \
-         patch('orchestrate.server.frontend_support_server.IntentPsopGenerator', return_value=fake_intent_gen), \
-         patch('orchestrate.server.frontend_support_server.SolutionPackageParser', return_value=fake_parser), \
          patch('orchestrate.server.frontend_support_server.get_agent_cards', return_value=[]), \
          patch('common.custom.HandlerRegistry', MagicMock()):
         yield

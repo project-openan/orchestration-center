@@ -55,6 +55,13 @@ def vision_profile() -> str | None:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+def parse_spg_chapter(pdf_path: str | Path, chapter: str = FLOW_CHAPTER) -> str | None:
+    if vision_profile() is not None:
+        _, markdown = parse_visual_chapter(pdf_path, chapter)
+        return markdown
+    return SolutionPackageParser().parse_pdf_chapter(str(pdf_path), chapter)
+
+
 def parse_visual_chapter(pdf_path: str | Path, chapter: str = FLOW_CHAPTER, *, llm=None) -> tuple[str, str]:
     try:
         with fitz.open(pdf_path) as pdf:

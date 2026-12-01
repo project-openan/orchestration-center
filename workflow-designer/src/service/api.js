@@ -195,15 +195,6 @@ function unwrapEnvelope(body) {
 
 // 鈹€鈹€鈹€鈹€ PDF Parsing 鈹€鈹€鈹€鈹€
 
-export async function parsePdf(file) {
-    const formData = new FormData();
-    formData.append('file', file);
-    const body = await api.post(`${ORCHESTRATE_BASE()}/parse-pdf`, formData);
-    return unwrapEnvelope(body);
-}
-
-// ──── Imported Solution Packages ────
-
 export async function listSolutionPackages() {
     return unwrapEnvelope(await api.get(`${ORCHESTRATE_BASE()}/solution-packages`));
 }
@@ -235,19 +226,19 @@ const generationOptions = ({ binding, catalog_version }) => ({
     ...(catalog_version === undefined ? {} : { catalog_version }),
 });
 
-export async function handlePlan(preflow, agentCards, options = {}) {
-    const body = await api.post(`${ORCHESTRATE_BASE()}/generate-from-preflow`, {
-        preflow: preflow,
-        ...(agentCards === undefined ? {} : { agent_cards: agentCards }),
-        ...generationOptions(options),
-    });
-    return unwrapEnvelope(body);
+export async function generateSpgFromPdf(file, binding) {
+    const data = new FormData();
+    data.append('source', 'spg_pdf');
+    data.append('file', file);
+    data.append('binding', binding);
+    return unwrapEnvelope(await api.post(`${ORCHESTRATE_BASE()}/generate-psop`, data, { timeout: 290000 }));
 }
 
 export async function generateWorkflowFromIntent(intent, name = "Generated Workflow", options = {}) {
-    const body = await api.post(`${ORCHESTRATE_BASE()}/generate-from-intent`, {
-        user_intent: intent,
-        workflow_name: name,
+    const body = await api.post(`${ORCHESTRATE_BASE()}/generate-psop`, {
+        source: 'intent',
+        input: intent,
+        name,
         ...generationOptions(options),
     });
     return unwrapEnvelope(body) || body;

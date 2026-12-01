@@ -23,7 +23,7 @@ import {
     ChevronRight, Sparkles, ChevronLeft, Code2, Trash2, Download, Eye, ArrowLeft, TriangleAlert,
     FlaskConical, FileJson, Network
 } from 'lucide-react';
-import { getRoleCatalog, getAgentCards, getWorkflow, getWorkflowById, getWorkflowBpmn, handlePlan, parsePdf, generateWorkflowFromIntent, delWorkflowById, getTemplates, importTemplate } from "@/service/api.js";
+import { getWorkflow, getWorkflowById, getWorkflowBpmn, generateSpgFromPdf, generateWorkflowFromIntent, delWorkflowById, getTemplates, importTemplate } from "@/service/api.js";
 import { transformWorkflowToReactFlow } from "./workflow/utils/index.jsx";
 import UnifiedWorkflow from "../orchestration_center/workflow/index.jsx";
 import SolutionPackages from "./packages/index.jsx";
@@ -95,16 +95,16 @@ const OrchestrationCenter = ({ isDark, mode }) => {
     const { t, i18n } = useTranslation();
     const [workflows, setWorkflows] = useState([]);
     const [selectedId, setSelectedId] = useState(null);
-    const [openedFromPackage, setOpenedFromPackage] = useState(false);
     const [currentWf, setCurrentWf] = useState(null);
     const [searchTerm, setSearchTerm] = useState('');
+    const [bindingFilter, setBindingFilter] = useState('all');
     const homeView = mode === 'manage' ? 'browse' : 'welcome';
     const [activeView, setActiveView] = useState(homeView); // 'welcome' | 'browse' | 'detail' | 'ai' | 'editor' | 'packages'
+    const [detailBackView, setDetailBackView] = useState(homeView);
     const [aiPrompt, setAiPrompt] = useState("");
     const [generationBinding, setGenerationBinding] = useState('role');
     const [generationError, setGenerationError] = useState(null);
     const [showConfig, setShowConfig] = useState(false);
-    const [browseMode, setBrowseMode] = useState('view');
     const [progress, setProgress] = useState(0);
     const [nodes, setNodes] = useState([]);
     const [edges, setEdges] = useState([]);
@@ -212,69 +212,19 @@ const OrchestrationCenter = ({ isDark, mode }) => {
 
     const handleFileChange = async (event) => {
         const file = event.target.files[0];
-
-        if (!file) return;
-        if (file.type !== "application/pdf") {
-            event.target.value = ''; // Clear selection
-            return;
-        }
-
-        const formData = new FormData();
-        // Attention: Corresponding to backend request. files ['file ']
-        formData.append('file', file);
-
-        setLoading(true);
-        setLoadingStatus(LOADING_STAGES.PARSING); // Phase 1
-        try {
-            setGenerationError(null);
-            const catalog = generationBinding === 'role' ? await getRoleCatalog() : null;
-            const contentData = await parsePdf(file);
-            const agentCards = generationBinding === 'instance' ? await getAgentCards() : null;
-            setLoadingStatus(LOADING_STAGES.PLANNING);
-            const agentCardsList = agentCards?.data || agentCards || [];
-            const finalPlan = await handlePlan(contentData, generationBinding === 'instance' ? agentCardsList : undefined, {
-                binding: generationBinding, ...(catalog ? { catalog_version: catalog.catalog_version } : {}),
-            });
-
-            setLoadingStatus(LOADING_STAGES.FINALIZING);
-            const design = finalPlan?.data || finalPlan;
-            setCurrentWf({ id: design.id, name: design.name, rawText: design });
-            setSelectedId(design.id);
-            setSavedWorkflowId(null);
-            const { nodes: n, edges: e } = transformWorkflowToReactFlow(design);
-            setNodes(n);
-            setEdges(e);
-            setActiveView('detail');
-        } catch (error) {
-            setGenerationError(generationErrorMessage(error));
-        } finally {
-            setLoading(false);
-            setLoadingStatus(LOADING_STAGES.IDLE);
-            event.target.value = '';
-        }
+        event.target.value = '';
+        await handleImportPdfFromPackage(file);
     };
 
     const handleImportPdfFromPackage = async (file) => {
-        if (!file || file.type !== "application/pdf") return;
-
-        const formData = new FormData();
-        formData.append('file', file);
+        if (!file || !file.name.toLowerCase().endsWith('.pdf')) return;
 
         setLoading(true);
-        setLoadingStatus(LOADING_STAGES.PARSING);
+        setLoadingStatus(LOADING_STAGES.PLANNING);
         try {
             setGenerationError(null);
-            const catalog = generationBinding === 'role' ? await getRoleCatalog() : null;
-            const contentData = await parsePdf(file);
-            const agentCards = generationBinding === 'instance' ? await getAgentCards() : null;
-            setLoadingStatus(LOADING_STAGES.PLANNING);
-            const agentCardsList = agentCards?.data || agentCards || [];
-            const finalPlan = await handlePlan(contentData, generationBinding === 'instance' ? agentCardsList : undefined, {
-                binding: generationBinding, ...(catalog ? { catalog_version: catalog.catalog_version } : {}),
-            });
-
-            setLoadingStatus(LOADING_STAGES.FINALIZING);
-            const design = finalPlan?.data || finalPlan;
+            const design = await generateSpgFromPdf(file, generationBinding);
+            setDetailBackView(homeView);
             setCurrentWf({ id: design.id, name: design.name, rawText: design });
             setSelectedId(design.id);
             setSavedWorkflowId(null);
@@ -301,6 +251,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                     tags: item.tags || [],
                     description: item.description,
                     source: item.source || 'unknown',
+                    binding: item.binding ?? 'instance',
                     created_at: item.created_at || null
                 }));
                 setWorkflows(data);
@@ -378,14 +329,16 @@ const OrchestrationCenter = ({ isDark, mode }) => {
     useEffect(() => {
         if (!selectedId) {
             setCurrentWf(null);
+            setDetailLoading(false);
             return;
         }
 
+        let cancelled = false;
         (async () => {
             try {
                 setDetailLoading(true);
                 const res = await getWorkflowById(selectedId);
-                if (res?.status === 'success') {
+                if (!cancelled && res?.status === 'success') {
                     const detailData = res.data;
 
                     setCurrentWf({
@@ -399,14 +352,14 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                     setNodes(n);
                     setEdges(e);
 
-                    if (activeView !== 'editor' && activeView !== 'browse') setActiveView('detail');
                 }
             } catch (e) {
                 console.error("Failed to obtain PSOP details:", e);
             } finally {
-                setDetailLoading(false);
+                if (!cancelled) setDetailLoading(false);
             }
         })();
+        return () => { cancelled = true; };
     }, [selectedId]);
 
     const handleDeleteWorkflow = async () => {
@@ -551,11 +504,29 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                     </div>
                 );
 
-            case 'browse':
+            case 'browse': {
+                const query = searchTerm.toLowerCase();
+                const visibleWorkflows = workflows.filter(workflow =>
+                    (bindingFilter === 'all' || workflow.binding === bindingFilter)
+                    && workflow.name.toLowerCase().includes(query));
                 return (
                     <div className="h-full flex flex-col animate-in fade-in duration-300">
                         <div className="shrink-0 px-6 py-4 border-b border-zinc-100 dark:border-zinc-800 flex items-center gap-3 flex-wrap">
-                            <div className="relative ml-auto">
+                            {homeView !== 'browse' && (
+                                <button type="button" onClick={() => { setSearchTerm(''); setActiveView(homeView); }}
+                                    className="group flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-all">
+                                    <ArrowLeft size={14} className="group-hover:-translate-x-1 transition-transform" />
+                                    {t('orchestration.back_to_options')}
+                                </button>
+                            )}
+                            <select aria-label={t('orchestration.bindingFilter')} value={bindingFilter}
+                                onChange={event => setBindingFilter(event.target.value)}
+                                className="ml-auto px-3 py-2 bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl text-xs font-bold">
+                                <option value="all">{t('orchestration.allBindings')}</option>
+                                <option value="role">{t('orchestration.roleMode')}</option>
+                                <option value="instance">{t('orchestration.instanceMode')}</option>
+                            </select>
+                            <div className="relative">
                                 <input
                                     type="text"
                                     placeholder={t('orchestration.search')}
@@ -565,7 +536,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                                 <Search className="absolute left-3 text-zinc-400" size={13} style={{ top: "50%", transform: "translateY(-50%)" }} />
                             </div>
                             <span className="px-2.5 py-1 rounded-full text-[10px] font-black bg-zinc-100 dark:bg-zinc-800 text-zinc-500">
-                                {workflows.length}
+                                {visibleWorkflows.length}
                             </span>
                         </div>
                         <div className="flex-1 overflow-y-auto custom-scrollbar px-6 py-4">
@@ -588,9 +559,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {workflows
-                                        .filter(wf => wf.name.toLowerCase().includes(searchTerm.toLowerCase()))
-                                        .map(wf => {
+                                    {visibleWorkflows.map(wf => {
                                             const src = wf.source || 'unknown';
                                             const SourceIcon = { graph_editor: Layout, ai_intent: MessageSquare, solution_package: Upload, template: Sparkles, unknown: Hash }[src] || Hash;
                                             const srcColor = { graph_editor: 'text-blue-500', ai_intent: 'text-purple-500', solution_package: 'text-amber-500', template: 'text-emerald-500', unknown: 'text-zinc-400' }[src] || 'text-zinc-400';
@@ -636,7 +605,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                                                     <td className="px-4 py-3 rounded-r-xl border-y border-r border-zinc-100 dark:border-zinc-800">
                                                         <div className="flex items-center gap-2">
                                                             <button
-                                                                onClick={() => { setSelectedId(wf.id); setBrowseMode('view'); setActiveView('detail'); }}
+                                                                onClick={() => { setSelectedId(wf.id); setDetailBackView('browse'); setActiveView('detail'); }}
                                                                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-black bg-blue-600 hover:bg-blue-500 text-white shadow-sm transition-colors"
                                                             >
                                                                 <Eye size={12} />
@@ -679,7 +648,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                                     <p className="text-xs font-bold uppercase tracking-widest">{t('orchestration.no_workflows')}</p>
                                 </div>
                             )}
-                            {workflows.length > 0 && workflows.filter(wf => wf.name.toLowerCase().includes(searchTerm.toLowerCase())).length === 0 && (
+                            {workflows.length > 0 && visibleWorkflows.length === 0 && (
                                 <div className="flex flex-col items-center justify-center py-16 text-zinc-400 dark:text-zinc-600">
                                     <Search size={28} className="mb-3 opacity-30" />
                                     <p className="text-xs font-bold uppercase tracking-widest">{t('orchestration.no_match_yet')}</p>
@@ -688,6 +657,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                         </div>
                     </div>
                 );
+            }
 
             case 'packages':
                 return (
@@ -695,9 +665,8 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                         onBack={() => setActiveView('welcome')}
                         onImportPdf={handleImportPdfFromPackage}
                         onViewWorkflow={(wfId) => {
-                            setOpenedFromPackage(true);
+                            setDetailBackView('packages');
                             setSelectedId(wfId);
-                            setBrowseMode('view');
                             setActiveView('detail');
                         }}
                         loading={loading && loadingStatus !== LOADING_STAGES.IDLE}
@@ -888,20 +857,6 @@ case 'ai':
                 <div
                     className="px-10 py-6 border-b border-zinc-50 dark:border-zinc-800 flex justify-between items-center  bg-white dark:bg-zinc-900 backdrop-blur-md shrink-0">
                     <div className="flex items-center gap-4">
-                        {activeView === 'detail' && openedFromPackage && (
-                            <button
-                                onClick={() => {
-                                    setActiveView('packages');
-                                    setSelectedId(null);
-                                    setCurrentWf(null);
-                                    setOpenedFromPackage(false);
-                                }}
-                                className="group flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-all"
-                            >
-                                <ArrowLeft size={14} className="group-hover:-translate-x-1 transition-transform" />
-                                {t('orchestration.back_to_packages')}
-                            </button>
-                        )}
                         {(activeView === 'editor' || activeView === 'ai') && (
                             <button
                                 onClick={() => {
@@ -923,11 +878,16 @@ case 'ai':
 
                             {activeView === 'detail' && (
                                 <button
-                                    onClick={() => setActiveView(homeView)}
+                                    onClick={() => {
+                                        setSelectedId(null);
+                                        setCurrentWf(null);
+                                        setActiveView(detailBackView);
+                                    }}
                                     className="group flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-all uppercase tracking-widest"
                                 >
                                     <ArrowLeft size={14} className="group-hover:-translate-x-1 transition-transform" />
-                                    {t('orchestration.back_to_list')}
+                                    {t(detailBackView === 'packages' ? 'orchestration.back_to_packages'
+                                        : detailBackView === 'browse' ? 'orchestration.back_to_list' : 'orchestration.back_to_options')}
                                 </button>
                             )}
                         {activeView === 'detail' && (

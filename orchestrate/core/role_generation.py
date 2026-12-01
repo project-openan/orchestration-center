@@ -20,7 +20,6 @@ from uuid import uuid4
 from loguru import logger
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
-from common.util.json_utils import parse_llm_json_response
 from orchestrate.core.catalog_gate import configured_catalog_path
 from orchestrate.core.model.psop import PSOP
 from orchestrate.core.model.role_catalog import RoleCatalog, read_role_catalog
@@ -157,127 +156,19 @@ def validate_current_catalog(context: RoleGenerationContext) -> None:
         raise RoleGenerationError("CATALOG_VERSION_UNAVAILABLE", "Catalog release changed during generation")
 
 
-def ask_role_json(llm, prompt: str, context: RoleGenerationContext, stage: str):
-    with generation_stage(context, stage):
-        try:
-            _, response = llm.ask_llm(prompt)
-        except Exception as error:
-            raise RoleGenerationServiceError("Role generation service failed") from error
-        try:
-            return parse_llm_json_response(response, redact_errors=True)
-        except (ValueError, TypeError) as error:
-            raise _invalid("Model returned invalid JSON") from error
-
-
-def _approved_references(projection):
-    return {(role["role_id"], role["role_version"], skill["skill_id"])
-            for role in projection["roles"] for skill in role["skills"]}
-
-
-def _validate_reference(approved, role_id, version, skill_id) -> None:
+def validate_generated_role_workflow(workflow: PSOP, context: RoleGenerationContext) -> PSOP:
+    """Validate the final generated PSOP against the request's catalog snapshot."""
     try:
-        valid = (role_id, version, skill_id) in approved
-    except TypeError:
-        valid = False
-    if not valid:
-        raise RoleGenerationError("INVALID_ROLE_SKILL", "Model selected an unapproved role/version/skill reference")
-
-
-def role_actions(payload) -> list[dict]:
-    if not isinstance(payload, list) or not payload or any(not isinstance(action, str) or not action.strip() for action in payload):
-        raise _invalid("Action extraction must return a non-empty list of descriptions")
-    return [dict(action_id=f"a{index}", description=action) for index, action in enumerate(payload, 1)]
-
-
-def match_role_actions(payload, actions, context: RoleGenerationContext) -> list[dict]:
-    """Validate complete action coverage before assigning server-owned task IDs."""
-    if not isinstance(payload, list) or len(payload) != len(actions):
-        raise _invalid("Action matching must cover every action exactly once")
-    known = {action["action_id"] for action in actions}
-    matches = {}
-    keys = {"action_id", "role_id", "role_version", "skill_id"}
-    approved = _approved_references(context.projection())
-    for match in payload:
-        if not isinstance(match, dict) or set(match) != keys or any(not isinstance(value, str) for value in match.values()):
-            raise _invalid("Invalid role action match")
-        action_id = match["action_id"]
-        if action_id not in known or action_id in matches:
-            raise _invalid("Unknown or duplicate action ID")
-        _validate_reference(approved, match["role_id"], match["role_version"], match["skill_id"])
-        matches[action_id] = match
-    return [dict(task_id=str(uuid4()), description=action["description"], binding="role",
-                 agent=matches[action["action_id"]]["role_id"], role_version=matches[action["action_id"]]["role_version"],
-                 skill=matches[action["action_id"]]["skill_id"])
-            for action in actions]
-
-
-def assemble_role_workflow(payload, context: RoleGenerationContext, *, expected_tasks=None) -> PSOP:
-    """Complete server-owned fields, reject explicit conflicts, then validate again.
-
-    Intentionally invoked more than once per request as defense in depth (no
-    LLM cost): right after model output, again after the caller assigns
-    server-owned name/user_intent/related_preflow fields, and once more from
-    validate_before_save immediately before persistence. Every call re-checks
-    references and the task set against the request-scoped catalog snapshot,
-    so a late mutation cannot reach storage; do not fold the repeat calls away.
-    """
-    projection = context.projection()
-    version = projection["catalog_version"]
-    approved = _approved_references(projection)
-    try:
-        if not isinstance(payload, dict):
-            raise _invalid()
-        data = json.loads(json.dumps(payload))
-        task_identity_fields = {"binding", "role_version", "binding_group", "task_id"}
-        if task_identity_fields.intersection(data):
-            raise _invalid("Role binding and task identity fields belong to subtasks")
-        if "catalog_version" in data and data["catalog_version"] != version:
-            raise RoleGenerationError("CATALOG_VERSION_UNAVAILABLE", "Model returned a conflicting catalog version")
-        data["catalog_version"] = version
-        data.setdefault("name", "Role Workflow")
-        steps = data.get("steps")
-        if not isinstance(steps, list) or not steps:
-            raise _invalid("Generated workflow has no steps")
-        expected = {task["task_id"]: task for task in expected_tasks} if expected_tasks is not None else None
-        seen = set()
-        for step in steps:
-            if not isinstance(step, dict) or not isinstance(step.get("subtasks"), list) or not step["subtasks"]:
-                raise _invalid("Generated step has no tasks")
-            if task_identity_fields.intersection(step):
-                raise _invalid("Role binding and task identity fields belong to subtasks")
-            for task in step["subtasks"]:
-                if not isinstance(task, dict) or task.get("binding", "role") != "role":
-                    raise _invalid("Generated tasks must use role binding")
-                task["binding"] = "role"
-                if expected is None:
-                    task.setdefault("task_id", str(uuid4()))
-                identity = task.get("task_id")
-                if not isinstance(identity, str) or not identity.strip() or identity in seen:
-                    raise _invalid("Generated task IDs must be non-empty and unique")
-                seen.add(identity)
-                if expected is not None:
-                    selected = expected.get(identity)
-                    if selected is None or any(task.get(key) != selected[key] for key in
-                                               ("agent", "role_version", "skill", "description")):
-                        raise _invalid("Structure generation changed the selected task set or identity")
-                _validate_reference(approved, task.get("agent"), task.get("role_version"), task.get("skill"))
-                if task.get("status", "pending") != "pending":
-                    raise _invalid("Generated tasks must start pending")
-        if expected is not None and seen != set(expected):
-            raise _invalid("Structure generation omitted selected tasks")
-        workflow = PSOP.model_validate(data)
-        names = [step.name for step in workflow.steps]
-        if len(set(names)) != len(names) or any(not name.strip() or name in {"end", "END", "endNode", "END_OF_WORKFLOW"} for name in names):
-            raise _invalid("Generated step names must be unique and non-reserved")
-        targets = set(names) | {"end", "END", "endNode", "END_OF_WORKFLOW"}
-        for step in workflow.steps:
-            if any(link.step not in targets for link in step.next or []):
-                raise _invalid("Generated workflow has unknown next references")
-            if any(name not in set(names) | {"*"} for name in step.context_from or []):
-                raise _invalid("Generated workflow has unknown context references")
-        context.catalog.validate_workflow(workflow)
-        return workflow
-    except RoleGenerationError:
-        raise
-    except (ValidationError, ValueError, TypeError, KeyError) as error:
-        raise _invalid() from error
+        checked = PSOP.model_validate(workflow.model_dump(mode="json"))
+        if (not checked.steps or any(not step.subtasks for step in checked.steps)
+                or any(task.binding != "role" or task.status != "pending"
+                       for step in checked.steps for task in step.subtasks)):
+            raise ValueError("Generated Role workflow must contain pending Role tasks")
+        context.catalog.validate_workflow(checked)
+        return checked
+    except (ValidationError, ValueError) as error:
+        if str(error) == "CATALOG_VERSION_UNAVAILABLE":
+            raise RoleGenerationError("CATALOG_VERSION_UNAVAILABLE", "Generated workflow uses a different catalog") from error
+        if str(error).startswith("INVALID_ROLE_SKILL:"):
+            raise RoleGenerationError("INVALID_ROLE_SKILL", "Generated workflow uses an unapproved skill") from error
+        raise _invalid("Generated workflow does not satisfy the Role contract") from error

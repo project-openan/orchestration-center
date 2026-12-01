@@ -181,6 +181,8 @@
     "generationMode": "生成模式",
     "roleMode": "角色绑定",
     "instanceMode": "实例绑定",
+    "bindingFilter": "按绑定方式筛选工作流",
+    "allBindings": "全部绑定方式",
     "title": "编排中心",
     "list_label": "核心运维流",
     "method_import": "解决方案包导入",

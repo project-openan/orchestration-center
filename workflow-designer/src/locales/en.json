@@ -181,6 +181,8 @@
     "generationMode": "Generation mode",
     "roleMode": "Role binding",
     "instanceMode": "Instance binding",
+    "bindingFilter": "Filter workflows by binding",
+    "allBindings": "All bindings",
     "title": "Orchestration",
     "list_label": "CORE O&M FLOWS",
     "method_import": "SolutionPackage Import",
