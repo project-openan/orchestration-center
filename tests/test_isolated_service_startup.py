@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 """Full start.main in a fresh child process; real HTTP/HTTPS file-mode APIs."""
-import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -13,6 +12,8 @@ import time
 
 import httpx
 import pytest
+
+from common.util.password_hash import FILE_HASH_PREFIX, hash_password
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -61,7 +62,7 @@ def test_fresh_service_login_cookie_and_workflow_crud(protocol, client_verify, p
                ORCH_ENABLE_HTTPS=str(protocol == "https").lower(), ORCH_VERIFY_CLIENT="false",
                ORCH_PUBLIC_SCHEME=public_scheme,
                TESTING="true", ORCH_DEV_INSECURE_MODE="true",
-               ORCH_ACCESS_PASSWORD=hashlib.sha256(b"ProcessUser9!").hexdigest())
+               ORCH_ACCESS_PASSWORD=FILE_HASH_PREFIX + hash_password("ProcessUser9!"))
     with (tmp_path / "service.log").open("w", encoding="utf-8") as log:
         process = subprocess.Popen([sys.executable, "-m", "orchestrate.start"], cwd=workspace,
                                    env=env, stdout=log, stderr=log)

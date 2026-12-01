@@ -36,6 +36,7 @@ from orchestrate.runtime.instance_projection import (
     configured_authorized_instances,
     configured_execution_scope,
 )
+from orchestrate.server import credential_revision
 from orchestrate.server.response_utils import ok, get_agent_cards
 from orchestrate.server.storage_error_response import storage_http_exception
 
@@ -73,9 +74,10 @@ def _identity_snapshot(request):
             raise HTTPException(503, "Custom authentication has no durable identity validation contract")
         value["provider_mode"] = mode
         if mode == "bearer":
-            value["credential_revision"] = hashlib.sha256(api_token(conf).encode()).hexdigest()
+            value.update(credential_revision.snapshot(credential_revision.KIND_API_TOKEN, api_token(conf)))
     elif not value["subject_id"]:
-        value["credential_revision"] = hashlib.sha256(str(conf.get("access_password", "")).encode()).hexdigest()
+        value.update(credential_revision.snapshot(
+            credential_revision.KIND_ACCESS_PASSWORD, str(conf.get("access_password", ""))))
     return value
 
 
@@ -243,7 +245,7 @@ class RunCoordinator:
         try:
             spec = job["request"]
             frozen_identity = spec.get("identity", {})
-            if not await asyncio.to_thread(validate_frozen_identity, frozen_identity):
+            if not await asyncio.to_thread(validate_frozen_identity, frozen_identity, job.get("created_at")):
                 raise ValueError("Submitting identity is no longer permitted to execute")
             cards = [ParseDict(card, AgentCard()) for card in spec["agent_cards"]]
             if not cards:
@@ -260,7 +262,7 @@ class RunCoordinator:
 
             async def dispatch_guard(envelope):
                 nonlocal sent
-                if not await asyncio.to_thread(validate_frozen_identity, frozen_identity):
+                if not await asyncio.to_thread(validate_frozen_identity, frozen_identity, job.get("created_at")):
                     raise ValueError("Submitting identity is no longer permitted to dispatch")
                 await asyncio.to_thread(self.repo.mark_dispatch, job_id, self.owner, fence, envelope)
                 sent = True
@@ -606,7 +608,33 @@ def remove_history_job(execution_id, request):
             raise HTTPException(404, "Execution not found")
 
 
-def validate_frozen_identity(identity):
+def _revision_matches(identity, kind, stored, created_at):
+    """Version-2 revisions match directly; unversioned ones go through the upgrade window.
+
+    A job frozen before a format-only access_password rewrite is matched through
+    the rewrite's compatibility entry, read only when the direct match fails.
+    """
+    documents = epoch = now = None
+    if identity.get("credential_revision_version") is None:
+        documents = current_context().documents
+        epoch = credential_revision.load_epoch(documents)
+        now = documents.now()
+    window = dict(created_at=created_at, epoch=epoch, now=now)
+    if credential_revision.matches(identity, kind, stored, **window):
+        return True
+    if kind != credential_revision.KIND_ACCESS_PASSWORD:
+        return False
+    compat = credential_revision.load_compat(documents or current_context().documents)
+    return compat is not None and credential_revision.matches(identity, kind, stored, compat=compat, **window)
+
+
+def validate_frozen_identity(identity, created_at=None):
+    """Whether the identity frozen into a job may still run it.
+
+    ``created_at`` is the job's creation time; it decides whether a revision
+    written before #206 (unversioned) is still within its upgrade window.
+    Raises credential_revision.LegacyCredentialRevisionExpired after that window.
+    """
     if identity.get("subject_id"):
         from orchestrate.server.auth import validate_job_identity
 
@@ -621,9 +649,8 @@ def validate_frozen_identity(identity):
             and external_auth_configured(conf)
             and (
                 mode != "bearer"
-                or hashlib.sha256(api_token(conf).encode()).hexdigest() == identity.get("credential_revision")
+                or _revision_matches(identity, credential_revision.KIND_API_TOKEN, api_token(conf), created_at)
             )
         )
-    return (
-        identity.get("credential_revision") == hashlib.sha256(str(conf.get("access_password", "")).encode()).hexdigest()
-    )
+    return _revision_matches(
+        identity, credential_revision.KIND_ACCESS_PASSWORD, str(conf.get("access_password", "")), created_at)

@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import json
 from types import SimpleNamespace
+from unittest import mock
 
 from a2a.types import AgentCard
 import pytest
@@ -25,7 +26,7 @@ from orchestrate.core.persistence import WorkflowStorageError
 from orchestrate.persistence.documents import FileDocuments
 from orchestrate.persistence.errors import StorageConflictError, StorageUnavailableError, StorageValidationError
 from orchestrate.runtime.durable_runs import CursorExpired, JobRepository
-from orchestrate.server import durable_api
+from orchestrate.server import access_password, credential_revision, durable_api
 from orchestrate.server.auth import SessionIdentity
 from orchestrate.server.durable_api import RunCoordinator, run_router
 from orchestrate.server.external_auth import MachineIdentity
@@ -41,7 +42,7 @@ def request_spec(**overrides):
         resolution_request={},
         verified_caller_id="alice",
         agent_cards=[{"name": "Host"}],
-        identity={"credential_revision": hashlib.sha256(b"configured-hash").hexdigest()},
+        identity=credential_revision.snapshot(credential_revision.KIND_ACCESS_PASSWORD, "configured-hash"),
     )
     spec.update(overrides)
     return spec
@@ -441,7 +442,9 @@ def test_identity_snapshot_pins_the_provider_mode_and_bearer_revision(monkeypatc
     snapshot = durable_api._identity_snapshot(request)
     assert snapshot["principal"] == "machine:api-client"
     assert snapshot["provider_mode"] == "bearer"
-    assert snapshot["credential_revision"] == hashlib.sha256(API_TOKEN.encode()).hexdigest()
+    assert snapshot["credential_revision"] == credential_revision.revision(
+        credential_revision.KIND_API_TOKEN, API_TOKEN)
+    assert snapshot["credential_revision_version"] == 2
     # Non-bearer providers freeze the mode only; there is no token revision to pin.
     monkeypatch.setattr(durable_api, "get_conf", lambda: {"external.auth.mode": "mtls"})
     snapshot = durable_api._identity_snapshot(request)
@@ -455,7 +458,9 @@ def test_identity_snapshot_ties_a_password_bound_user_to_the_configured_secret(m
     request.state.user_identity = SessionIdentity("alice", "user")
     snapshot = durable_api._identity_snapshot(request)
     assert snapshot["principal"] == "user:alice"
-    assert snapshot["credential_revision"] == hashlib.sha256(b"configured-hash").hexdigest()
+    assert snapshot["credential_revision"] == credential_revision.revision(
+        credential_revision.KIND_ACCESS_PASSWORD, "configured-hash")
+    assert snapshot["credential_revision_version"] == 2
     request.state.user_identity = SessionIdentity("alice", "user", subject_id="sub-1")
     snapshot = durable_api._identity_snapshot(request)
     assert "credential_revision" not in snapshot
@@ -1345,23 +1350,134 @@ def test_remove_history_job_requires_the_run_owner(tmp_path, monkeypatch):
 
 def test_frozen_user_revision_must_match_the_configured_password(monkeypatch):
     monkeypatch.setattr(durable_api, "get_conf", lambda: {"access_password": "configured-hash"})
-    identity = {"credential_revision": hashlib.sha256(b"configured-hash").hexdigest()}
+    identity = credential_revision.snapshot(credential_revision.KIND_ACCESS_PASSWORD, "configured-hash")
     assert durable_api.validate_frozen_identity(identity)
-    assert not durable_api.validate_frozen_identity({"credential_revision": "stale"})
+    assert not durable_api.validate_frozen_identity({"credential_revision": "stale", "credential_revision_version": 2})
+
+
+def test_legacy_revision_follows_the_upgrade_window(monkeypatch, tmp_path):
+    """Unversioned revisions from before #206: accepted only for jobs created before the epoch."""
+    docs = FileDocuments(tmp_path)
+    epoch = credential_revision.ensure_epoch(docs)
+    monkeypatch.setattr(durable_api, "current_context", lambda: SimpleNamespace(documents=docs))
+    monkeypatch.setattr(durable_api, "get_conf", lambda: {"access_password": "configured-hash"})
+    legacy = {"credential_revision": hashlib.sha256(b"configured-hash").hexdigest()}
+    assert durable_api.validate_frozen_identity(legacy, epoch - 60)
+    assert not durable_api.validate_frozen_identity(legacy, epoch + 1)
+    assert not durable_api.validate_frozen_identity(legacy)
+    monkeypatch.setattr(docs, "now", lambda: epoch + credential_revision.LEGACY_MAX_AGE_SECONDS + 1)
+    with pytest.raises(credential_revision.LegacyCredentialRevisionExpired):
+        durable_api.validate_frozen_identity(legacy, epoch - 60)
+
+
+LEGACY_PLAINTEXT = "LegacyAdmin9!"
+
+
+def _file_mode_deployment(monkeypatch, tmp_path, plaintext=LEGACY_PLAINTEXT):
+    """A file-mode deployment upgraded to #206 while server.conf still holds a legacy value."""
+    monkeypatch.delenv("ORCH_ACCESS_PASSWORD", raising=False)
+    monkeypatch.setattr(access_password, "_reported", set())
+    docs = FileDocuments(tmp_path / "data")
+    epoch = credential_revision.ensure_epoch(docs)
+    conf_path = tmp_path / "server.conf"
+    legacy = hashlib.sha256(plaintext.encode()).hexdigest()
+    conf_path.write_text(f"access_password={legacy}\n", encoding="utf-8")
+    monkeypatch.setattr(durable_api, "current_context", lambda: SimpleNamespace(documents=docs))
+    monkeypatch.setattr(durable_api, "get_conf", lambda: {
+        "access_password": access_password.configured_value_in_conf(str(conf_path))})
+    return docs, epoch, str(conf_path), legacy
+
+
+def test_format_rewrite_keeps_submitted_jobs_valid_until_a_real_password_change(monkeypatch, tmp_path):
+    """#206 review matrix: A (unversioned, before the upgrade) and B (v2, frozen while the rewrite
+    was deferred) survive the login rewrite; D a repeated rewrite changes nothing and does not
+    extend the legacy window; C a real password change afterwards rejects both."""
+    docs, epoch, conf_path, legacy = _file_mode_deployment(monkeypatch, tmp_path)
+    job_a = {"credential_revision": credential_revision.legacy_revision(legacy)}
+    created_a = epoch - 60
+
+    # First login after the upgrade: server.conf is not writable, so the rewrite is deferred.
+    with mock.patch.object(access_password, "update_access_password_in_conf", side_effect=OSError("read-only")):
+        assert not access_password.upgrade_legacy_access_password(legacy, LEGACY_PLAINTEXT, conf_path, documents=docs)
+    assert credential_revision.load_compat(docs) is None
+    job_b = credential_revision.snapshot(credential_revision.KIND_ACCESS_PASSWORD, legacy)
+    created_b = epoch + 60
+    assert durable_api.validate_frozen_identity(job_a, created_a)
+    assert durable_api.validate_frozen_identity(job_b, created_b)
+
+    # A later login rewrites the value; the password itself is unchanged.
+    assert access_password.upgrade_legacy_access_password(legacy, LEGACY_PLAINTEXT, conf_path, documents=docs)
+    rewritten = access_password.configured_value_in_conf(conf_path)
+    assert rewritten.startswith("v4:")
+    assert durable_api.validate_frozen_identity(job_a, created_a)
+    assert durable_api.validate_frozen_identity(job_b, created_b)
+    job_after = credential_revision.snapshot(credential_revision.KIND_ACCESS_PASSWORD, rewritten)
+    assert durable_api.validate_frozen_identity(job_after, created_b)
+
+    # D: another login still holding the legacy value, and a login with the new value,
+    # change nothing: the file and the single compatibility entry stay as they were.
+    entry = credential_revision.load_compat(docs)
+    assert not access_password.upgrade_legacy_access_password(legacy, LEGACY_PLAINTEXT, conf_path, documents=docs)
+    assert not access_password.upgrade_legacy_access_password(rewritten, LEGACY_PLAINTEXT, conf_path, documents=docs)
+    assert access_password.configured_value_in_conf(conf_path) == rewritten
+    assert credential_revision.load_compat(docs) == entry
+    # ...and the legacy window still closes 30 days after the epoch, not after the rewrite.
+    with mock.patch.object(docs, "now", lambda: epoch + credential_revision.LEGACY_MAX_AGE_SECONDS + 1):
+        with pytest.raises(credential_revision.LegacyCredentialRevisionExpired):
+            durable_api.validate_frozen_identity(job_a, created_a)
+        assert durable_api.validate_frozen_identity(job_b, created_b)
+
+    # C: a real password change (the change-password path) rejects A, B and post-rewrite jobs.
+    assert access_password.update_access_password_in_conf(
+        conf_path, access_password.hash_access_password("NewAdmin9!pass"))
+    assert not durable_api.validate_frozen_identity(job_a, created_a)
+    assert not durable_api.validate_frozen_identity(job_b, created_b)
+    assert not durable_api.validate_frozen_identity(job_after, created_b)
+
+
+def test_each_rewrite_replaces_the_compatibility_entry(monkeypatch, tmp_path):
+    """Only the latest rewrite is honoured: entries never accumulate."""
+    docs, epoch, conf_path, first_legacy = _file_mode_deployment(monkeypatch, tmp_path)
+    first_job = credential_revision.snapshot(credential_revision.KIND_ACCESS_PASSWORD, first_legacy)
+    assert access_password.upgrade_legacy_access_password(first_legacy, LEGACY_PLAINTEXT, conf_path, documents=docs)
+    assert durable_api.validate_frozen_identity(first_job, epoch + 60)
+
+    # The operator replaces the password with another legacy value (a real change), which a later
+    # login rewrites in turn.
+    second_plaintext = "SecondLegacy9!"
+    second_legacy = hashlib.sha256(second_plaintext.encode()).hexdigest()
+    assert access_password.update_access_password_in_conf(conf_path, second_legacy)
+    second_job = credential_revision.snapshot(credential_revision.KIND_ACCESS_PASSWORD, second_legacy)
+    assert access_password.upgrade_legacy_access_password(second_legacy, second_plaintext, conf_path, documents=docs)
+
+    entry = credential_revision.load_compat(docs)
+    assert entry["legacy_revision"] == credential_revision.legacy_revision(second_legacy)
+    assert durable_api.validate_frozen_identity(second_job, epoch + 120)
+    assert not durable_api.validate_frozen_identity(first_job, epoch + 60)
+
+
+def test_rewrite_is_skipped_when_it_cannot_be_recorded(monkeypatch, tmp_path):
+    """Rewriting without the compatibility entry would strand submitted jobs, so it does not happen."""
+    docs, epoch, conf_path, legacy = _file_mode_deployment(monkeypatch, tmp_path)
+    job = credential_revision.snapshot(credential_revision.KIND_ACCESS_PASSWORD, legacy)
+    with mock.patch.object(docs, "save", side_effect=StorageUnavailableError("store offline")):
+        assert not access_password.upgrade_legacy_access_password(legacy, LEGACY_PLAINTEXT, conf_path, documents=docs)
+    assert access_password.configured_value_in_conf(conf_path) == legacy
+    assert durable_api.validate_frozen_identity(job, epoch + 60)
 
 
 def test_frozen_machine_identity_binds_mode_and_current_token(monkeypatch):
     monkeypatch.setattr(durable_api, "get_conf", lambda: {
         "external.auth.mode": "bearer", "external.auth.token_env": "GAP_TEST_TOKEN"})
     monkeypatch.setenv("GAP_TEST_TOKEN", API_TOKEN)
-    revision = hashlib.sha256(API_TOKEN.encode()).hexdigest()
+    revision = credential_revision.snapshot(credential_revision.KIND_API_TOKEN, API_TOKEN)
     assert durable_api.validate_frozen_identity(
-        {"principal": "machine:api-client", "provider_mode": "bearer", "credential_revision": revision})
+        {"principal": "machine:api-client", "provider_mode": "bearer", **revision})
     monkeypatch.setenv("GAP_TEST_TOKEN", "rotated-" + "x" * 34)  # token rotation keeps >= 32 chars
     assert not durable_api.validate_frozen_identity(
-        {"principal": "machine:api-client", "provider_mode": "bearer", "credential_revision": revision})
+        {"principal": "machine:api-client", "provider_mode": "bearer", **revision})
     assert not durable_api.validate_frozen_identity(
-        {"principal": "machine:api-client", "provider_mode": "mtls", "credential_revision": revision})
+        {"principal": "machine:api-client", "provider_mode": "mtls", **revision})
 
 
 def test_frozen_subject_identity_defers_to_session_authority(monkeypatch):

@@ -16,17 +16,21 @@
 #    under the License.
 
 #!/usr/bin/env python3
-"""Generate SHA-256 hash for access_password config.
+"""Generate the access_password value for file-mode account login.
 
 Usage:
     python generate_access_password.py
 
-Then copy the output hash to etc/conf/server.conf:
-    access_password=<hash>
+Then copy the output value to etc/conf/server.conf:
+    access_password=v4:<bcrypt hash>
+
+The value is a salted bcrypt hash with the "v4:" scheme marker. Older releases
+printed an unsalted SHA-256 hash, which is deprecated (#206).
 """
 
-import hashlib
 import sys
+
+from common.util.password_hash import FILE_HASH_PREFIX, hash_password
 
 
 def main():
@@ -42,9 +46,9 @@ def main():
     if not password:
         print("Error: password cannot be empty")
         return
-    hash_value = hashlib.sha256(password.encode()).hexdigest()
+    hash_value = FILE_HASH_PREFIX + hash_password(password)
     print()
-    print(f"SHA-256 hash: {hash_value}")
+    print(f"bcrypt hash: {hash_value}")
     print()
     print("Add this to etc/conf/server.conf:")
     print(f"  access_password={hash_value}")

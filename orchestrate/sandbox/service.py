@@ -160,7 +160,7 @@ class SandboxService:
             try:
                 if identity is not None:
                     from orchestrate.server.durable_api import validate_frozen_identity
-                    if not await asyncio.to_thread(validate_frozen_identity, identity):
+                    if not await asyncio.to_thread(validate_frozen_identity, identity, job.get("created_at")):
                         raise ValueError("Submitting identity is no longer permitted to run sandbox verification")
                 conf = get_conf()
                 scheme = "https" if str(conf.get("enable_https", "true")).lower() == "true" else "http"

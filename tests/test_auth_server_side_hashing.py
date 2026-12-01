@@ -16,6 +16,7 @@
 #    under the License.
 
 import hashlib
+import stat
 
 import bcrypt
 import os
@@ -191,5 +192,28 @@ class TestChangePasswordFileMode:
             with pytest.raises(HTTPException) as exc_info:
                 await srv.change_password(request, _http_request(token))
             assert exc_info.value.status_code == 401
+        finally:
+            store.revoke(token)
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+    async def test_change_password_preserves_the_server_conf_mode(self, monkeypatch, tmp_path):
+        """The change-password path shares the atomic writer; it must not reset the mode to 0600."""
+        old_hash = hashlib.sha256(b"OldPassw0rd!").hexdigest()
+        conf_path = tmp_path / "server.conf"
+        conf_path.write_text(f"access_password={old_hash}\n", encoding="utf-8")
+        conf_path.chmod(0o640)
+
+        monkeypatch.setattr(srv, "get_conf", lambda: {"persistence_mode": "file", "access_password": old_hash})
+        monkeypatch.setattr(srv.get_conf, "cache_clear", lambda: None, raising=False)
+        monkeypatch.setattr(srv, "server_conf_path", lambda: str(conf_path))
+
+        store = srv.get_session_store()
+        token, _ = store.create("admin")
+        try:
+            request = srv.ChangePasswordRequest(old_password="OldPassw0rd!", new_password="NewPassw0rd!")
+            result = await srv.change_password(request, _http_request(token))
+            assert result["message"] == "Password changed successfully"
+            assert conf_path.read_text(encoding="utf-8").startswith("access_password=v4:$2")
+            assert stat.S_IMODE(conf_path.stat().st_mode) == 0o640
         finally:
             store.revoke(token)

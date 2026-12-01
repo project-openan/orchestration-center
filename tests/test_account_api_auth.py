@@ -2,13 +2,13 @@
 # All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Shared account authentication; synthetic credentials and isolated storage only."""
-import hashlib
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
 import pytest
 
+from orchestrate.server.access_password import hash_access_password
 from orchestrate.server import account_api, auth, frontend_support_server as server, middleware
 from orchestrate.server.external_auth import external_auth_mode
 from orchestrate.server.gateway_policy import BROWSER_GATEWAY_HEADER
@@ -20,7 +20,7 @@ CREDENTIALS = {"username": "admin", "password": "AccountUser9!"}
 @pytest.fixture
 def accounts(monkeypatch):
     conf = {"ip": "0.0.0.0", "enable_https": "false", "persistence_mode": "file",
-            "access_password": hashlib.sha256(CREDENTIALS["password"].encode()).hexdigest(),
+            "access_password": hash_access_password(CREDENTIALS["password"]),
             "access_token_ttl": "60"}
     context = SimpleNamespace(has_users=False)
     monkeypatch.delenv("TESTING", raising=False)

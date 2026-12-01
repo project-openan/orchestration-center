@@ -2,7 +2,6 @@
 # All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Real TLS backend + browser relay; nginx container acceptance is separate."""
-import hashlib
 import socket
 import ssl
 import threading
@@ -14,7 +13,10 @@ import pytest
 import uvicorn
 
 from test_storage_http_transport import _tls_files
+from orchestrate.server.access_password import hash_access_password
 from orchestrate.server.gateway_policy import BROWSER_GATEWAY_HEADER
+
+USER_PASSWORD_HASH = hash_access_password("SyntheticUser9!")
 
 
 @pytest.fixture(params=[False, True], ids=["https-no-mtls", "https-mtls"])
@@ -32,7 +34,7 @@ def browser_gateway(request, tmp_path, monkeypatch):
     monkeypatch.setattr(file_handlers, "get_workflow_storage", lambda: storage)
     conf = {"ip": "0.0.0.0", "enable_https": "true", "verify_client": str(request.param).lower(),
             "external.auth.mode": "auto", "persistence_mode": "file", "public_scheme": "http",
-            "access_password": hashlib.sha256(b"SyntheticUser9!").hexdigest()}
+            "access_password": USER_PASSWORD_HASH}
     monkeypatch.setattr(auth, "get_conf", lambda: conf)
     monkeypatch.setattr(app_server, "get_conf", lambda: conf)
     monkeypatch.setattr(auth, "_session_store", auth._SessionStore())
@@ -145,7 +147,7 @@ def test_browser_gateway_requires_independent_user_authentication(browser_gatewa
         response = browser.get(path)
         assert response.status_code == 503 and "boundary-canary" not in response.text
         assert browser.post(gateway + "/api/v1/auth/token", json={"username": "admin", "password": "SyntheticUser9!"}).status_code == 503
-        conf["access_password"] = hashlib.sha256(b"SyntheticUser9!").hexdigest()
+        conf["access_password"] = USER_PASSWORD_HASH
         assert browser.get(path).status_code == 401
         response = browser.post(gateway + "/rest/v1/orchestrate/auth/login",
                                 json={"username": "admin", "password": "SyntheticUser9!"})

@@ -18,7 +18,8 @@ ssl_crl_file=
 # Outbound server verification is independent of inbound client authentication.
 client_verify_server=true
 
-# SHA-256 frontend password hash (generate_access_password.py), or bootstrap
+# File-mode password hash: the 'v4:' bcrypt value printed by
+# generate_access_password.py (a bare SHA-256 value is deprecated), or bootstrap
 # database users with OC_ADMIN_INITIAL_PASSWORD. Supply via protected runtime
 # config/ORCH_ACCESS_PASSWORD, never bake into an image.
 access_password=

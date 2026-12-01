@@ -254,8 +254,23 @@ persistence_mode=file
 access_password=<generated_password_hash>
 ```
 
-Run `python generate_access_password.py` for the single `admin` account. Keep actual
-server.conf local. Missing authentication configuration rejects startup; there is no anonymous development mode.
+Run `python generate_access_password.py` for the single `admin` account and paste the
+`access_password=v4:...` line it prints. Keep actual server.conf local.
+
+Older releases printed a bare 64-character SHA-256 value. That format is deprecated: a new
+deployment refuses to start with it, and an existing deployment starts with a warning and
+rewrites the value to bcrypt in server.conf after the next successful login. If the value
+comes from `ORCH_ACCESS_PASSWORD` or server.conf is read-only, it cannot be rewritten; replace
+it with the output of the generator yourself. `ORCH_ALLOW_LEGACY_ACCESS_PASSWORD=1` lets a new
+deployment start with a legacy value during a migration.
+
+Durable runs already submitted keep running across that rewrite: it changes only how the
+password is stored, while a real password change still stops them. A run submitted before the
+upgrade is accepted for up to 30 days after this release first started; after that it fails with
+an error that starts with `LEGACY_CREDENTIAL_REVISION_EXPIRED:`. Submit such a run again.
+
+The bcrypt value contains `$`. In a Docker Compose `.env` file or YAML, write each `$` as `$$`
+so Compose does not treat it as a variable. Missing authentication configuration rejects startup; there is no anonymous development mode.
 
 ### Production Mode (HTTPS + Login)
 
@@ -440,7 +455,7 @@ When executing a workflow, the system pushes execution progress in real time via
    - SQL bootstrap creates `admin` with your explicit first-boot secret. Change it in the UI and log in again; there is no fixed default password.
    - To register a new account (PostgreSQL/MySQL mode with `auth.register.enabled=true`), click the registration link on the login page.
    - In `file` mode, the username is `admin` and the password is the value set in `access_password` (before hashing).
-   - To change the admin password in file mode, regenerate the hash: `python generate_access_password.py`
+   - To change the admin password in file mode, use the change-password dialog, or regenerate the value with `python generate_access_password.py` and replace `access_password`. A legacy SHA-256 value is rewritten to bcrypt automatically after a successful login.
 
 3. **Configure the Service Address (Optional)**
 

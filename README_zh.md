@@ -302,7 +302,7 @@ flowchart TB
 
 | 配置项 | 说明 | 默认值 |
 |--------|------|--------|
-| `access_password` | 文件模式登录密码的版本化哈希，兼容旧 SHA-256。留空是未配置账号认证，不是关闭认证；默认 HTTP/HTTPS 均拒绝以此配置启动。 | 空（未配置） |
+| `access_password` | 文件模式登录密码的 `v4:` bcrypt 哈希，由 `generate_access_password.py` 生成（裸 SHA-256 值已弃用：新部署拒绝启动，已有部署在登录成功后改写为 bcrypt）。留空是未配置账号认证，不是关闭认证；默认 HTTP/HTTPS 均拒绝以此配置启动。 | 空（未配置） |
 | `access_token_ttl` | 会话令牌有效期（秒）。 | `43200`（12小时） |
 | `persistence_mode` | `postgresql` 或 `mysql` 启用数据库用户管理；`file` 使用配置密码认证。 | `file` |
 
@@ -454,6 +454,7 @@ workflow-engine 不初始化已废弃的协商状态机。上述配置与上文�
 根目录 Compose 是本地部署基线，不是一条命令即可验收的生产方案。需先准备共享 `openan-net`、
 可访问的注册中心、`ORCH_ACCESS_PASSWORD` 哈希、`etc/config/models.yaml` 和其引用的环境秘密。
 文件不存在时复制公开模板，不覆盖现场配置；运行配置、证书和真实 `.env` 不进入镜像或 Git。
+该哈希值包含 `$`，写入 Compose 的 `.env` 或 YAML 时须将每个 `$` 写为 `$$`。
 根 Compose 默认后端 HTTP、注册中心 URL 为 `http://openan-registry-center:5000`，前端为
 `http://localhost:3003`；这不代表服务所有启动方式都默认 HTTP，也不表示免登录。
 `docker compose up -d --build` 前须核对端口、卷权限和注册中心独立 Token。

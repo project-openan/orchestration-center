@@ -975,7 +975,7 @@ async def test_service_rejects_revoked_identity_before_running(monkeypatch, tmp_
     monkeypatch.setattr("orchestrate.sandbox.service.run_sandbox", failing_run_sandbox)
     monkeypatch.setattr(
         "orchestrate.server.durable_api.validate_frozen_identity",
-        lambda identity: False,
+        lambda identity, created_at=None: False,
     )
     service = SandboxService(lambda **kwargs: None, store)
     verification_id = await service.start(_psop(), [], identity={"sub": "admin"})
@@ -1150,7 +1150,7 @@ async def test_scheduler_survives_listing_failures(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_service_completes_real_stub_run_with_default_control_point(monkeypatch, tmp_path):
     monkeypatch.setattr(
-        "orchestrate.server.durable_api.validate_frozen_identity", lambda identity: True
+        "orchestrate.server.durable_api.validate_frozen_identity", lambda identity, created_at=None: True
     )
     store = SandboxStore(tmp_path)
     service = SandboxService(

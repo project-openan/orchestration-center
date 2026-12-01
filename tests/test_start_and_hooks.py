@@ -521,7 +521,8 @@ def test_direct_execution_prints_banner_then_starts_the_server(monkeypatch):
     source = Path(start_module.__file__).read_text(encoding="utf-8")
     storage = SimpleNamespace(has_users=False, mode="file",
                               check_ready=lambda: None, initialize=lambda: None,
-                              close=lambda: None)
+                              close=lambda: None,
+                              documents=SimpleNamespace(get=lambda namespace, key: {"epoch": 0.0}))
     monkeypatch.setattr("common.util.config_util.get_conf", lambda: {
         "enable_https": "false", "ip": "127.0.0.1", "port": "5001"})
     monkeypatch.setattr("common.util.persistence_mode.validate_storage_mode", lambda: None)
