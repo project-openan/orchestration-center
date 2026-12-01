@@ -49,7 +49,7 @@ def authenticate_account(username: str, password: str, *, conf: dict, storage) -
             user = {"username": "admin", "role": "admin", "must_change_password": False}
             # A deprecated unsalted SHA-256 value is rewritten to bcrypt now that
             # the plaintext is known (#206); this never fails the login.
-            upgrade_legacy_access_password(stored, password)
+            upgrade_legacy_access_password(stored, password, documents=getattr(storage, "documents", None))
         else:
             user = None
     if user is None:

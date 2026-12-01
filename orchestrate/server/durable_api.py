@@ -609,13 +609,23 @@ def remove_history_job(execution_id, request):
 
 
 def _revision_matches(identity, kind, stored, created_at):
-    """Version-2 revisions match directly; unversioned ones go through the upgrade window."""
-    epoch = now = None
+    """Version-2 revisions match directly; unversioned ones go through the upgrade window.
+
+    A job frozen before a format-only access_password rewrite is matched through
+    the rewrite's compatibility entry, read only when the direct match fails.
+    """
+    documents = epoch = now = None
     if identity.get("credential_revision_version") is None:
         documents = current_context().documents
         epoch = credential_revision.load_epoch(documents)
         now = documents.now()
-    return credential_revision.matches(identity, kind, stored, created_at=created_at, epoch=epoch, now=now)
+    window = dict(created_at=created_at, epoch=epoch, now=now)
+    if credential_revision.matches(identity, kind, stored, **window):
+        return True
+    if kind != credential_revision.KIND_ACCESS_PASSWORD:
+        return False
+    compat = credential_revision.load_compat(documents or current_context().documents)
+    return compat is not None and credential_revision.matches(identity, kind, stored, compat=compat, **window)
 
 
 def validate_frozen_identity(identity, created_at=None):
