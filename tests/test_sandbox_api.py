@@ -434,3 +434,278 @@ async def test_service_times_out_a_long_running_verification(monkeypatch, tmp_pa
     assert service.status(verification_id)["status"] == "timed_out"
     assert stored["status"] == "timed_out"
     assert "exceeded" in stored["report"]["error"]
+
+
+# ===========================================================================
+# API error-contract tests: every endpoint must map failures to stable
+# HTTP statuses instead of leaking driver errors or crashing the worker.
+# ===========================================================================
+
+from fastapi import HTTPException  # noqa: E402
+from orchestrate.persistence.errors import StorageUnavailableError  # noqa: E402
+
+
+class _ProbeStore(_FakeStore):
+    def __init__(self):
+        super().__init__()
+        self.statuses = {}
+        self.templates = []
+        self.save_error = None
+        self.load_templates_error = None
+
+    def save_templates(self, workflow_id, templates):
+        if self.save_error is not None:
+            raise self.save_error
+        return len(templates)
+
+    def load_templates(self, workflow_id):
+        if self.load_templates_error is not None:
+            raise self.load_templates_error
+        return [StubTemplate(response_text=text) for text in self.templates]
+
+
+class _ProbeService:
+    """Fake sandbox service with the full API surface and injectable failures."""
+
+    def __init__(self):
+        self.store = _ProbeStore()
+        self.failures = {}
+        self.started = None
+
+    def _maybe_fail(self, operation):
+        error = self.failures.get(operation)
+        if error is not None:
+            raise error
+
+    async def start(self, psop, agent_cards, **kwargs):
+        self._maybe_fail("start")
+        self.started = {"workflow_id": psop.id}
+        return "verification-1"
+
+    async def cancel_and_delete(self, verification_id, principal=None):
+        self._maybe_fail("delete")
+        return self.store.delete_report(verification_id)
+
+    def report(self, verification_id, principal=None):
+        self._maybe_fail("report")
+        return self.store.load_report(verification_id)
+
+    def status(self, verification_id, principal=None):
+        self._maybe_fail("status")
+        return self.store.statuses.get(verification_id)
+
+    def list_reports(self, principal=None):
+        self._maybe_fail("list")
+        return self.store.list_reports()
+
+    def events(self, verification_id, principal=None):
+        self._maybe_fail("events")
+        return [{"type": "replayed"}]
+
+    def validate_templates(self, payload):
+        if not isinstance(payload, list):
+            raise ValueError("templates must be a JSON array")
+        if any(item.get("response_text") == "bad" for item in payload):
+            raise ValueError("Invalid stub template")
+        return payload
+
+
+@pytest.fixture()
+def probe_client(monkeypatch):
+    service = _ProbeService()
+    monkeypatch.setattr(sandbox_api, "sandbox_service", service)
+    monkeypatch.setattr(sandbox_api.SharedHandlers, "retrieval", lambda: _FakeRetrieval())
+
+    async def fake_agent_cards():
+        return []
+
+    monkeypatch.setattr(sandbox_api, "get_agent_cards", fake_agent_cards)
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def verified_fixture(request, call_next):
+        from orchestrate.server.auth import SessionIdentity
+        request.state.user_identity = SessionIdentity("fixture-admin", "admin")
+        return await call_next(request)
+
+    app.include_router(sandbox_api.sandbox_router, prefix="/rest/v1/orchestrate")
+    yield TestClient(app, raise_server_exceptions=False), service
+
+
+def test_start_rejects_a_malformed_editor_snapshot(probe_client):
+    api, service = probe_client
+    response = api.post(
+        "/rest/v1/orchestrate/sandbox/wf-1/run",
+        json={"psop": {"name": "no steps declared"}},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"].startswith("Invalid workflow snapshot")
+    assert service.started is None
+
+
+def test_start_reports_a_missing_workflow(probe_client):
+    api, service = probe_client
+    response = api.post("/rest/v1/orchestrate/sandbox/missing-wf/run", json={})
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Workflow missing-wf not found"
+    assert service.started is None
+
+
+def test_start_maps_storage_outage_to_503(probe_client):
+    api, service = probe_client
+    service.failures["start"] = StorageUnavailableError("sqlite locked")
+
+    response = api.post("/rest/v1/orchestrate/sandbox/wf-1/run", json={})
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Storage backend unavailable"
+
+
+def test_start_maps_unexpected_failure_to_500(probe_client):
+    api, service = probe_client
+    service.failures["start"] = RuntimeError("boom")
+
+    response = api.post("/rest/v1/orchestrate/sandbox/wf-1/run", json={})
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Failed to start sandbox verification"
+
+
+def test_list_reports_success_and_error_mapping(probe_client):
+    api, service = probe_client
+
+    ok_response = api.get("/rest/v1/orchestrate/sandbox/verifications")
+    assert ok_response.status_code == 200
+    assert ok_response.json()["data"] == []
+
+    service.failures["list"] = StorageUnavailableError("sqlite locked")
+    assert api.get("/rest/v1/orchestrate/sandbox/verifications").status_code == 503
+
+    service.failures["list"] = RuntimeError("boom")
+    unavailable = api.get("/rest/v1/orchestrate/sandbox/verifications")
+    assert unavailable.status_code == 500
+    assert unavailable.json()["detail"] == "Failed to list sandbox reports"
+
+
+def test_get_report_falls_back_to_live_status_while_running(probe_client):
+    api, service = probe_client
+    service.store.statuses["verification-1"] = {"status": "running"}
+
+    response = api.get("/rest/v1/orchestrate/sandbox/verifications/verification-1")
+
+    assert response.status_code == 200
+    assert response.json()["data"] == {"status": "running"}
+
+
+def test_get_report_404_for_unknown_verification(probe_client):
+    api, _ = probe_client
+
+    response = api.get("/rest/v1/orchestrate/sandbox/verifications/ghost")
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Sandbox verification not found"
+
+
+def test_get_report_error_mapping(probe_client):
+    api, service = probe_client
+    service.failures["report"] = StorageUnavailableError("sqlite locked")
+    assert api.get("/rest/v1/orchestrate/sandbox/verifications/verification-1").status_code == 503
+
+    service.failures["report"] = RuntimeError("boom")
+    unavailable = api.get("/rest/v1/orchestrate/sandbox/verifications/verification-1")
+    assert unavailable.status_code == 500
+    assert unavailable.json()["detail"] == "Failed to get sandbox report"
+
+
+def test_delete_report_error_mapping(probe_client):
+    api, service = probe_client
+    service.failures["delete"] = StorageUnavailableError("sqlite locked")
+    assert api.delete("/rest/v1/orchestrate/sandbox/verifications/verification-1").status_code == 503
+
+    service.failures["delete"] = RuntimeError("boom")
+    unavailable = api.delete("/rest/v1/orchestrate/sandbox/verifications/verification-1")
+    assert unavailable.status_code == 500
+    assert unavailable.json()["detail"] == "Failed to delete sandbox report"
+
+
+def test_events_replay_for_a_running_verification(probe_client):
+    api, service = probe_client
+    service.store.statuses["verification-1"] = {"status": "running"}
+
+    response = api.get("/rest/v1/orchestrate/sandbox/verifications/verification-1/events")
+
+    assert response.status_code == 200
+    assert response.json()["data"] == [{"type": "replayed"}]
+
+
+def test_events_404_for_unknown_verification(probe_client):
+    api, _ = probe_client
+
+    response = api.get("/rest/v1/orchestrate/sandbox/verifications/ghost/events")
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Sandbox verification not found"
+
+
+def test_events_error_mapping(probe_client):
+    api, service = probe_client
+    service.store.statuses["verification-1"] = {"status": "running"}
+    service.failures["events"] = StorageUnavailableError("sqlite locked")
+    assert api.get("/rest/v1/orchestrate/sandbox/verifications/verification-1/events").status_code == 503
+
+    service.failures["report"] = RuntimeError("boom")
+    unavailable = api.get("/rest/v1/orchestrate/sandbox/verifications/verification-1/events")
+    assert unavailable.status_code == 500
+    assert unavailable.json()["detail"] == "Failed to get sandbox events"
+
+
+def test_get_templates_roundtrip(probe_client):
+    api, service = probe_client
+    service.store.templates = ["hello"]
+
+    response = api.get("/rest/v1/orchestrate/sandbox/templates/wf-1")
+
+    assert response.status_code == 200
+    assert response.json()["data"][0]["response_text"] == "hello"
+
+
+def test_get_templates_error_mapping(probe_client):
+    api, service = probe_client
+    service.store.load_templates_error = StorageUnavailableError("sqlite locked")
+    assert api.get("/rest/v1/orchestrate/sandbox/templates/wf-1").status_code == 503
+
+    service.store.load_templates_error = RuntimeError("boom")
+    unavailable = api.get("/rest/v1/orchestrate/sandbox/templates/wf-1")
+    assert unavailable.status_code == 500
+    assert unavailable.json()["detail"] == "Failed to load sandbox templates"
+
+
+def test_save_templates_rejects_invalid_payload(probe_client):
+    api, service = probe_client
+
+    response = api.put(
+        "/rest/v1/orchestrate/sandbox/templates/wf-1",
+        json=[{"response_text": "bad"}],
+    )
+
+    assert response.status_code == 400
+    assert "Invalid stub template" in response.json()["detail"]
+
+
+def test_save_templates_error_mapping(probe_client):
+    api, service = probe_client
+    service.store.save_error = StorageUnavailableError("sqlite locked")
+    assert api.put(
+        "/rest/v1/orchestrate/sandbox/templates/wf-1",
+        json=[{"response_text": "ok"}],
+    ).status_code == 503
+
+    service.store.save_error = RuntimeError("boom")
+    unavailable = api.put(
+        "/rest/v1/orchestrate/sandbox/templates/wf-1",
+        json=[{"response_text": "ok"}],
+    )
+    assert unavailable.status_code == 500
+    assert unavailable.json()["detail"] == "Failed to save sandbox templates"

@@ -15,15 +15,21 @@
 //    License for the specific language governing permissions and limitations
 //    under the License.
 import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { dump } from 'js-yaml';
-import { Search, Loader2, Layout, Hash,
+import {
+    Search, Loader2, Layout, Hash,
     Plus, Upload, MessageSquare,
-    ChevronRight, Sparkles, ChevronLeft, Code2, Trash2, Download, Eye, ArrowLeft, TriangleAlert, Columns3 } from 'lucide-react';
-import { getAgentCards, getWorkflow, getWorkflowById, handlePlan, parsePdf, generateWorkflowFromIntent, delWorkflowById, getTemplates, importTemplate } from "@/service/api.js";
+    ChevronRight, Sparkles, ChevronLeft, Code2, Trash2, Download, Eye, ArrowLeft, TriangleAlert,
+    FlaskConical, FileJson, Network
+} from 'lucide-react';
+import { getWorkflow, getWorkflowById, getWorkflowBpmn, generateSpgFromPdf, generateWorkflowFromIntent, delWorkflowById, getTemplates, importTemplate } from "@/service/api.js";
 import { transformWorkflowToReactFlow } from "./workflow/utils/index.jsx";
 import UnifiedWorkflow from "../orchestration_center/workflow/index.jsx";
-import { transformReactFlowToPSOP } from "../orchestration_center/workflow/utils/index.jsx";
 import SolutionPackages from "./packages/index.jsx";
+import SandboxDialog from "@/components/sandbox/SandboxDialog.jsx";
+import GenerationMode from './generationMode.jsx';
+import { generationErrorMessage } from './generationErrors.js';
 import { useTranslation } from 'react-i18next';
 
 
@@ -91,13 +97,14 @@ const OrchestrationCenter = ({ isDark, mode }) => {
     const [selectedId, setSelectedId] = useState(null);
     const [currentWf, setCurrentWf] = useState(null);
     const [searchTerm, setSearchTerm] = useState('');
+    const [bindingFilter, setBindingFilter] = useState('all');
     const homeView = mode === 'manage' ? 'browse' : 'welcome';
     const [activeView, setActiveView] = useState(homeView); // 'welcome' | 'browse' | 'detail' | 'ai' | 'editor' | 'packages'
+    const [detailBackView, setDetailBackView] = useState(homeView);
     const [aiPrompt, setAiPrompt] = useState("");
+    const [generationBinding, setGenerationBinding] = useState('role');
+    const [generationError, setGenerationError] = useState(null);
     const [showConfig, setShowConfig] = useState(false);
-    const [browseMode, setBrowseMode] = useState('view');
-    const [viewInitialMode, setViewInitialMode] = useState('flow');
-    const [exportMenuFor, setExportMenuFor] = useState(null);
     const [progress, setProgress] = useState(0);
     const [nodes, setNodes] = useState([]);
     const [edges, setEdges] = useState([]);
@@ -112,6 +119,10 @@ const OrchestrationCenter = ({ isDark, mode }) => {
     // Delete confirmation related status
     const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
     const [wfToDelete, setWfToDelete] = useState(null);
+    // Sandbox verification opened from the workflow view (detail) page. No
+    // psop snapshot is passed on purpose: the backend loads the saved
+    // workflow by id, which is exactly what the preview is showing.
+    const [showSandbox, setShowSandbox] = useState(false);
     // Workflow id returned by the first save of a brand-new design, so that
     // subsequent saves update the same workflow instead of creating duplicates
     const [savedWorkflowId, setSavedWorkflowId] = useState(null);
@@ -123,6 +134,64 @@ const OrchestrationCenter = ({ isDark, mode }) => {
     useEffect(() => {
         if (activeView !== 'editor') setEditorDirty(false);
     }, [activeView]);
+
+    // Workflow-table export (manage view): PSOP JSON / BPMN XML, driven by the
+    // per-row download button. exportMenuId is the workflow whose format menu
+    // is open, exportingId the one whose download is in flight.
+    const [exportMenuId, setExportMenuId] = useState(null);
+    const [exportMenuPos, setExportMenuPos] = useState({ top: 0, left: 0 });
+    const [exportingId, setExportingId] = useState(null);
+    const [exportToast, setExportToast] = useState(null); // { type: 'success'|'error', msg }
+
+    useEffect(() => {
+        if (!exportToast) return undefined;
+        const timer = setTimeout(() => setExportToast(null), 3000);
+        return () => clearTimeout(timer);
+    }, [exportToast]);
+
+    const sanitizeExportFilename = (name) => (
+        (name || 'workflow').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 128) || 'workflow'
+    );
+
+    const downloadExportFile = (filename, content, mime) => {
+        const blob = new Blob([content], { type: mime });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        URL.revokeObjectURL(url);
+    };
+
+    // Table-row export: PSOP keeps the exact stored JSON; BPMN asks the
+    // backend to convert the retrieved PSOP on the fly.
+    const handleExportWorkflow = async (wf, format) => {
+        setExportMenuId(null);
+        setExportingId(wf.id);
+        try {
+            if (format === 'bpmn') {
+                const xml = await getWorkflowBpmn(wf.id);
+                downloadExportFile(`${sanitizeExportFilename(wf.name)}.bpmn`, xml, 'application/xml');
+            } else {
+                const res = await getWorkflowById(wf.id);
+                if (res?.status !== 'success') throw new Error(res?.message || 'export failed');
+                downloadExportFile(
+                    `${sanitizeExportFilename(wf.name)}.psop.json`,
+                    JSON.stringify(res.data, null, 2),
+                    'application/json'
+                );
+            }
+            setExportToast({ type: 'success', msg: t('orchestration.export_success') });
+        } catch (e) {
+            console.error('Workflow export failed:', e);
+            setExportToast({ type: 'error', msg: t('orchestration.export_failed') });
+        } finally {
+            setExportingId(null);
+        }
+    };
+
     useEffect(() => {
         let timer;
         if (loading) {
@@ -143,113 +212,33 @@ const OrchestrationCenter = ({ isDark, mode }) => {
 
     const handleFileChange = async (event) => {
         const file = event.target.files[0];
-
-        if (!file) return;
-        if (file.type !== "application/pdf") {
-            event.target.value = ''; // Clear selection
-            return;
-        }
-
-        const formData = new FormData();
-        // Attention: Corresponding to backend request. files ['file ']
-        formData.append('file', file);
-
-        setLoading(true);
-        setLoadingStatus(LOADING_STAGES.PARSING); // Phase 1
-        try {
-            const contentData = await parsePdf(file);
-            const agentCards = await getAgentCards();
-            setLoadingStatus(LOADING_STAGES.PLANNING);
-            const agentCardsList = agentCards?.data || agentCards || [];
-            const finalPlan = await handlePlan(contentData, agentCardsList);
-
-            setLoadingStatus(LOADING_STAGES.FINALIZING);
-            const { nodes: n, edges: e } = transformWorkflowToReactFlow(finalPlan);
-            setNodes(n);
-            setEdges(e);
-            setActiveView('detail');
-        } catch (error) {
-            const errorMsg = error.response?.data?.error || "Server response exception";
-            console.error("Upload failed:", errorMsg);
-        } finally {
-            setLoading(false);
-            setLoadingStatus(LOADING_STAGES.IDLE);
-            event.target.value = '';
-        }
+        event.target.value = '';
+        await handleImportPdfFromPackage(file);
     };
 
     const handleImportPdfFromPackage = async (file) => {
-        if (!file || file.type !== "application/pdf") return;
-
-        const formData = new FormData();
-        formData.append('file', file);
+        if (!file || !file.name.toLowerCase().endsWith('.pdf')) return;
 
         setLoading(true);
-        setLoadingStatus(LOADING_STAGES.PARSING);
+        setLoadingStatus(LOADING_STAGES.PLANNING);
         try {
-            const contentData = await parsePdf(file);
-            const agentCards = await getAgentCards();
-            setLoadingStatus(LOADING_STAGES.PLANNING);
-            const agentCardsList = agentCards?.data || agentCards || [];
-            const finalPlan = await handlePlan(contentData, agentCardsList);
-
-            setLoadingStatus(LOADING_STAGES.FINALIZING);
-            const { nodes: n, edges: e } = transformWorkflowToReactFlow(finalPlan);
+            setGenerationError(null);
+            const design = await generateSpgFromPdf(file, generationBinding);
+            setDetailBackView(homeView);
+            setCurrentWf({ id: design.id, name: design.name, rawText: design });
+            setSelectedId(design.id);
+            setSavedWorkflowId(null);
+            const { nodes: n, edges: e } = transformWorkflowToReactFlow(design);
             setNodes(n);
             setEdges(e);
             setActiveView('detail');
         } catch (error) {
-            const errorMsg = error.response?.data?.error || "Server response exception";
-            console.error("Upload failed:", errorMsg);
+            setGenerationError(generationErrorMessage(error));
         } finally {
             setLoading(false);
             setLoadingStatus(LOADING_STAGES.IDLE);
         }
     };
-
-    const handleExportWorkflow = async (wfId, fmt) => {
-        setExportMenuFor(null);
-        try {
-            if (fmt === 'bpmn') {
-                const res = await fetch(`/api/orchestrate/rest/v1/orchestrate/workflows/${wfId}/bpmn`, { credentials: 'include' });
-                if (!res.ok) throw new Error(`BPMN export failed: ${res.status}`);
-                const xml = await res.text();
-                const dispo = res.headers.get('content-disposition') || '';
-                const mm = String(dispo).match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
-                const fname = mm ? decodeURIComponent(mm[1]) : `${wfId}.bpmn`;
-                const blob = new Blob([xml], { type: 'application/xml' });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = fname;
-                document.body.appendChild(a);
-                a.click();
-                document.body.removeChild(a);
-                URL.revokeObjectURL(url);
-            } else {
-                const res = await getWorkflowById(wfId);
-                const data = res?.data ?? res;
-                const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = `${wfId}.psop.json`;
-                document.body.appendChild(a);
-                a.click();
-                document.body.removeChild(a);
-                URL.revokeObjectURL(url);
-            }
-        } catch (e) {
-            console.error('Export failed:', e);
-        }
-    };
-
-    useEffect(() => {
-        if (!exportMenuFor) return undefined;
-        const close = () => setExportMenuFor(null);
-        window.addEventListener('click', close);
-        return () => window.removeEventListener('click', close);
-    }, [exportMenuFor]);
 
     const fetchWorkflows = async () => {
         try {
@@ -262,6 +251,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                     tags: item.tags || [],
                     description: item.description,
                     source: item.source || 'unknown',
+                    binding: item.binding ?? 'instance',
                     created_at: item.created_at || null
                 }));
                 setWorkflows(data);
@@ -302,6 +292,16 @@ const OrchestrationCenter = ({ isDark, mode }) => {
         }
     };
 
+    const acceptCanvasSave = (savedId, design, graph) => {
+        if (design && graph) {
+            setCurrentWf({ id: savedId, name: design.name, rawText: { ...design, id: savedId } });
+            setNodes(graph.nodes);
+            setEdges(graph.edges);
+        } else if (savedId) {
+            refreshWorkflowMeta(savedId);
+        }
+    };
+
     const handleImportTemplate = async (tplId) => {
         try {
             setImportingTpl(tplId);
@@ -329,14 +329,16 @@ const OrchestrationCenter = ({ isDark, mode }) => {
     useEffect(() => {
         if (!selectedId) {
             setCurrentWf(null);
+            setDetailLoading(false);
             return;
         }
 
+        let cancelled = false;
         (async () => {
             try {
                 setDetailLoading(true);
                 const res = await getWorkflowById(selectedId);
-                if (res?.status === 'success') {
+                if (!cancelled && res?.status === 'success') {
                     const detailData = res.data;
 
                     setCurrentWf({
@@ -350,14 +352,14 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                     setNodes(n);
                     setEdges(e);
 
-                    if (activeView !== 'editor' && activeView !== 'browse') setActiveView('detail');
                 }
             } catch (e) {
                 console.error("Failed to obtain PSOP details:", e);
             } finally {
-                setDetailLoading(false);
+                if (!cancelled) setDetailLoading(false);
             }
         })();
+        return () => { cancelled = true; };
     }, [selectedId]);
 
     const handleDeleteWorkflow = async () => {
@@ -502,11 +504,29 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                     </div>
                 );
 
-            case 'browse':
+            case 'browse': {
+                const query = searchTerm.toLowerCase();
+                const visibleWorkflows = workflows.filter(workflow =>
+                    (bindingFilter === 'all' || workflow.binding === bindingFilter)
+                    && workflow.name.toLowerCase().includes(query));
                 return (
                     <div className="h-full flex flex-col animate-in fade-in duration-300">
                         <div className="shrink-0 px-6 py-4 border-b border-zinc-100 dark:border-zinc-800 flex items-center gap-3 flex-wrap">
-                            <div className="relative ml-auto">
+                            {homeView !== 'browse' && (
+                                <button type="button" onClick={() => { setSearchTerm(''); setActiveView(homeView); }}
+                                    className="group flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-all">
+                                    <ArrowLeft size={14} className="group-hover:-translate-x-1 transition-transform" />
+                                    {t('orchestration.back_to_options')}
+                                </button>
+                            )}
+                            <select aria-label={t('orchestration.bindingFilter')} value={bindingFilter}
+                                onChange={event => setBindingFilter(event.target.value)}
+                                className="ml-auto px-3 py-2 bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl text-xs font-bold">
+                                <option value="all">{t('orchestration.allBindings')}</option>
+                                <option value="role">{t('orchestration.roleMode')}</option>
+                                <option value="instance">{t('orchestration.instanceMode')}</option>
+                            </select>
+                            <div className="relative">
                                 <input
                                     type="text"
                                     placeholder={t('orchestration.search')}
@@ -516,7 +536,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                                 <Search className="absolute left-3 text-zinc-400" size={13} style={{ top: "50%", transform: "translateY(-50%)" }} />
                             </div>
                             <span className="px-2.5 py-1 rounded-full text-[10px] font-black bg-zinc-100 dark:bg-zinc-800 text-zinc-500">
-                                {workflows.length}
+                                {visibleWorkflows.length}
                             </span>
                         </div>
                         <div className="flex-1 overflow-y-auto custom-scrollbar px-6 py-4">
@@ -539,9 +559,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {workflows
-                                        .filter(wf => wf.name.toLowerCase().includes(searchTerm.toLowerCase()))
-                                        .map(wf => {
+                                    {visibleWorkflows.map(wf => {
                                             const src = wf.source || 'unknown';
                                             const SourceIcon = { graph_editor: Layout, ai_intent: MessageSquare, solution_package: Upload, template: Sparkles, unknown: Hash }[src] || Hash;
                                             const srcColor = { graph_editor: 'text-blue-500', ai_intent: 'text-purple-500', solution_package: 'text-amber-500', template: 'text-emerald-500', unknown: 'text-zinc-400' }[src] || 'text-zinc-400';
@@ -587,38 +605,29 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                                                     <td className="px-4 py-3 rounded-r-xl border-y border-r border-zinc-100 dark:border-zinc-800">
                                                         <div className="flex items-center gap-2">
                                                             <button
-                                                                onClick={() => { setSelectedId(wf.id); setBrowseMode('view'); setViewInitialMode('flow'); setActiveView('detail'); }}
+                                                                onClick={() => { setSelectedId(wf.id); setDetailBackView('browse'); setActiveView('detail'); }}
                                                                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-black bg-blue-600 hover:bg-blue-500 text-white shadow-sm transition-colors"
                                                             >
                                                                 <Eye size={12} />
                                                                 {t('orchestration.view_action')}
                                                             </button>
                                                             <button
-                                                                onClick={(e) => { e.stopPropagation(); setSelectedId(wf.id); setBrowseMode('view'); setViewInitialMode('swimlane'); setActiveView('detail'); }}
-                                                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-black border-indigo-300 text-indigo-600 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-500/10 dark:text-indigo-300 dark:border-indigo-500/40 dark:hover:bg-indigo-500/20 border-y border-l"
+                                                                onClick={(e) => {
+                                                                    e.stopPropagation();
+                                                                    const rect = e.currentTarget.getBoundingClientRect();
+                                                                    setExportMenuPos({
+                                                                        top: rect.bottom + 6,
+                                                                        left: Math.max(8, Math.min(rect.left, window.innerWidth - 200)),
+                                                                    });
+                                                                    setExportMenuId(exportMenuId === wf.id ? null : wf.id);
+                                                                }}
+                                                                title={t('orchestration.export_title')}
+                                                                className="p-1.5 hover:bg-blue-50 hover:text-blue-500 dark:hover:bg-blue-900/30 dark:hover:text-blue-400 text-zinc-400 rounded-lg transition-all"
                                                             >
-                                                                <Columns3 size={12} />
-                                                                {t('orchestration.view_swimlane_action')}
+                                                                {exportingId === wf.id
+                                                                    ? <Loader2 size={13} className="animate-spin" />
+                                                                    : <Download size={13} />}
                                                             </button>
-                                                            <div className="relative">
-                                                                <button
-                                                                    onClick={(e) => { e.stopPropagation(); setExportMenuFor(exportMenuFor === wf.id ? null : wf.id); }}
-                                                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-black border-emerald-300 text-emerald-600 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-500/10 dark:text-emerald-300 dark:border-emerald-500/40 dark:hover:bg-emerald-500/20 border-y border-l"
-                                                                >
-                                                                    <Download size={12} />
-                                                                    {t('orchestration.export_menu')}
-                                                                </button>
-                                                                {exportMenuFor === wf.id && (
-                                                                    <div className="absolute left-0 top-full mt-1 w-40 rounded-xl border shadow-xl z-50 overflow-hidden bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-700">
-                                                                        <button onClick={(e) => { e.stopPropagation(); handleExportWorkflow(wf.id, 'bpmn'); }} className="w-full px-3 py-2 text-left text-[11px] font-bold hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200">
-                                                                            {t('orchestration.export_as_bpmn')}
-                                                                        </button>
-                                                                        <button onClick={(e) => { e.stopPropagation(); handleExportWorkflow(wf.id, 'psop'); }} className="w-full px-3 py-2 text-left text-[11px] font-bold hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200 border-t border-zinc-100 dark:border-zinc-800">
-                                                                            {t('orchestration.export_as_psop')}
-                                                                        </button>
-                                                                    </div>
-                                                                )}
-                                                            </div>
                                                             <button
                                                                 onClick={(e) => { e.stopPropagation(); setWfToDelete(wf); setShowDeleteConfirm(true); }}
                                                                 className="p-1.5 hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-900/30 dark:hover:text-red-400 text-zinc-400 rounded-lg transition-all"
@@ -639,7 +648,7 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                                     <p className="text-xs font-bold uppercase tracking-widest">{t('orchestration.no_workflows')}</p>
                                 </div>
                             )}
-                            {workflows.length > 0 && workflows.filter(wf => wf.name.toLowerCase().includes(searchTerm.toLowerCase())).length === 0 && (
+                            {workflows.length > 0 && visibleWorkflows.length === 0 && (
                                 <div className="flex flex-col items-center justify-center py-16 text-zinc-400 dark:text-zinc-600">
                                     <Search size={28} className="mb-3 opacity-30" />
                                     <p className="text-xs font-bold uppercase tracking-widest">{t('orchestration.no_match_yet')}</p>
@@ -647,6 +656,24 @@ const OrchestrationCenter = ({ isDark, mode }) => {
                             )}
                         </div>
                     </div>
+                );
+            }
+
+            case 'packages':
+                return (
+                    <SolutionPackages
+                        onBack={() => setActiveView('welcome')}
+                        onImportPdf={handleImportPdfFromPackage}
+                        onViewWorkflow={(wfId) => {
+                            setDetailBackView('packages');
+                            setSelectedId(wfId);
+                            setActiveView('detail');
+                        }}
+                        loading={loading && loadingStatus !== LOADING_STAGES.IDLE}
+                        loadingStatus={loadingStatus}
+                        progress={progress}
+                        t={t}
+                    />
                 );
 
             case 'packages':
@@ -707,7 +734,8 @@ case 'ai':
                                             setLoading(true);
                                             setLoadingStatus(LOADING_STAGES.GENERATING);
                                             try {
-                                                const result = await generateWorkflowFromIntent(aiPrompt);
+                                                setGenerationError(null);
+                                                const result = await generateWorkflowFromIntent(aiPrompt, undefined, { binding: generationBinding });
                                                 const { nodes: n, edges: e } = transformWorkflowToReactFlow(result);
                                                 setNodes(n);
                                                 setEdges(e);
@@ -717,7 +745,7 @@ case 'ai':
                                                 setSavedWorkflowId(null);
                                                 setActiveView('editor');
                                             } catch (err) {
-                                                console.error("Generate failed:", err);
+                                                setGenerationError(generationErrorMessage(err));
                                             } finally {
                                                 setLoading(false);
                                                 setLoadingStatus(LOADING_STAGES.IDLE);
@@ -786,9 +814,19 @@ case 'ai':
                             >
                                 {showConfig ? <ChevronLeft size={16} /> : <ChevronRight size={16} />}
                             </button>
+                            {activeView === 'detail' && (
+                                <button
+                                    onClick={() => setShowSandbox(true)}
+                                    title={t('workflow.toolbar.sandbox')}
+                                    className="absolute right-4 top-8 -translate-y-1/2 z-[70] flex items-center gap-2 px-3 py-1.5 rounded-lg uppercase text-[11px] font-bold shadow-sm active:scale-95 transition-all bg-violet-600 hover:bg-violet-500 text-white"
+                                >
+                                    <FlaskConical size={13} />
+                                    <span>{t('workflow.toolbar.sandbox')}</span>
+                                </button>
+                            )}
                             <UnifiedWorkflow
                                 mode={activeView === 'detail' ? 'view' : 'edit'}
-                                initialViewMode={viewInitialMode}
+                                newWorkflowBinding={generationBinding}
                                 isDark={isDark}
                                 // Props for View mode
                                 nodes={nodes}
@@ -799,6 +837,7 @@ case 'ai':
                                 workflowId={selectedId || currentWf?.id || savedWorkflowId}
                                 workflowName={currentWf?.name}
                                 workflowDescription={currentWf?.rawText?.description}
+                                workflowMetadata={currentWf?.rawText}
                                 onCancel={() => {
                                     if (mode === 'manage') {
                                         // 工作流管理菜单：编辑器退出直接回管理表格
@@ -811,9 +850,9 @@ case 'ai':
                                         setActiveView(homeView);
                                     }
                                 }}
-                                onSaveSuccess={(savedId) => {
+                                onSaveSuccess={(savedId, design, graph) => {
                                     if (savedId && !selectedId) setSavedWorkflowId(savedId);
-                                    if (savedId) refreshWorkflowMeta(savedId);
+                                    acceptCanvasSave(savedId, design, graph);
                                     fetchWorkflows();
                                 }}
                                 onDirtyChange={setEditorDirty}
@@ -835,7 +874,7 @@ case 'ai':
                 <div
                     className="px-10 py-6 border-b border-zinc-50 dark:border-zinc-800 flex justify-between items-center  bg-white dark:bg-zinc-900 backdrop-blur-md shrink-0">
                     <div className="flex items-center gap-4">
-                        {(activeView === 'ai') && (
+                        {(activeView === 'editor' || activeView === 'ai') && (
                             <button
                                 onClick={() => {
                                     if (activeView === 'editor' && editorDirty) {
@@ -856,11 +895,16 @@ case 'ai':
 
                             {activeView === 'detail' && (
                                 <button
-                                    onClick={() => setActiveView(homeView)}
+                                    onClick={() => {
+                                        setSelectedId(null);
+                                        setCurrentWf(null);
+                                        setActiveView(detailBackView);
+                                    }}
                                     className="group flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-all uppercase tracking-widest"
                                 >
                                     <ArrowLeft size={14} className="group-hover:-translate-x-1 transition-transform" />
-                                    {t('orchestration.back_to_list')}
+                                    {t(detailBackView === 'packages' ? 'orchestration.back_to_packages'
+                                        : detailBackView === 'browse' ? 'orchestration.back_to_list' : 'orchestration.back_to_options')}
                                 </button>
                             )}
                         {activeView === 'detail' && (
@@ -879,35 +923,14 @@ case 'ai':
                                 <span>{t('orchestration.edit')}</span>
                             </button>
                         )}
-                        {activeView === 'detail' && (
-                            <button
-                                onClick={() => {
-                                    const psopData = transformReactFlowToPSOP(nodes, edges, {
-                                        id: selectedId || undefined,
-                                        name: currentWf?.name,
-                                        description: currentWf?.rawText?.description,
-                                    });
-                                    const blob = new Blob([JSON.stringify(psopData, null, 2)], { type: 'application/json' });
-                                    const url = URL.createObjectURL(blob);
-                                    const a = document.createElement('a');
-                                    a.href = url;
-                                    a.download = `${currentWf?.name || selectedId || 'workflow'}.psop.json`;
-                                    document.body.appendChild(a);
-                                    a.click();
-                                    document.body.removeChild(a);
-                                    URL.revokeObjectURL(url);
-                                }}
-                                className="flex items-center gap-2 px-3 py-1.5 rounded-md uppercase text-[12px] font-bold shadow-sm active:scale-95 active:shadow-inner bg-indigo-600 hover:bg-indigo-500 text-white shadow-indigo-200"
-                                title={t('orchestration.export_workflow')}
-                            >
-                                <Download size={14} />
-                                <span>{t('orchestration.export_workflow')}</span>
-                            </button>
-                        )}
                     </div>
                 </div>
                 )}
 
+                {['welcome', 'ai', 'packages'].includes(activeView) && <div className="px-10 py-3 border-b border-zinc-100 dark:border-zinc-800">
+                    <GenerationMode value={generationBinding} onChange={value => { setGenerationBinding(value); setGenerationError(null); }} disabled={loading} />
+                </div>}
+                {generationError && <p role="alert" className="px-10 py-3 text-sm text-rose-600">{generationError}</p>}
                 <div className="flex-1 relative overflow-hidden">
                     {renderContent()}
                 </div>
@@ -994,6 +1017,59 @@ case 'ai':
                         </div>
                     </div>
                 </div>
+            )}
+
+            {/* Sandbox verification opened from the workflow view (detail)
+                page. Without a psop snapshot the backend verifies the saved
+                workflow by id, which is what the preview shows. */}
+            {showSandbox && (selectedId || currentWf?.id || savedWorkflowId) && (
+                <SandboxDialog
+                    workflowId={selectedId || currentWf?.id || savedWorkflowId}
+                    isDark={isDark}
+                    onClose={() => setShowSandbox(false)}
+                />
+            )}
+
+            {/* Export format dropdown (manage-view table, portaled to body so
+                the scrollable table container can't clip it) */}
+            {exportMenuId && createPortal(
+                <>
+                    <div
+                        className="fixed inset-0 z-[9998]"
+                        onClick={() => setExportMenuId(null)}
+                    />
+                    <div
+                        className="fixed z-[9999] w-48 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-xl py-1.5 animate-in fade-in zoom-in-95 duration-150"
+                        style={{ top: exportMenuPos.top, left: exportMenuPos.left }}
+                    >
+                        <div className="px-3 pt-1 pb-1.5 text-[9px] font-black uppercase tracking-[0.2em] text-zinc-400">
+                            {t('orchestration.export_title')}
+                        </div>
+                        <button
+                            onClick={() => handleExportWorkflow(workflows.find(wf => wf.id === exportMenuId), 'psop')}
+                            className="w-full flex items-center gap-2 px-3 py-2 text-xs font-bold text-zinc-600 dark:text-zinc-300 hover:bg-blue-50 dark:hover:bg-blue-900/30 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                        >
+                            <FileJson size={13} />
+                            <span>{t('orchestration.export_psop')}</span>
+                        </button>
+                        <button
+                            onClick={() => handleExportWorkflow(workflows.find(wf => wf.id === exportMenuId), 'bpmn')}
+                            className="w-full flex items-center gap-2 px-3 py-2 text-xs font-bold text-zinc-600 dark:text-zinc-300 hover:bg-blue-50 dark:hover:bg-blue-900/30 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                        >
+                            <Network size={13} />
+                            <span>{t('orchestration.export_bpmn')}</span>
+                        </button>
+                    </div>
+                </>,
+                document.body
+            )}
+
+            {/* Export result toast (manage-view PSOP/BPMN download) */}
+            {exportToast && createPortal(
+                <div className={`fixed bottom-6 left-1/2 -translate-x-1/2 z-[10000] px-5 py-2.5 rounded-xl text-xs font-bold shadow-xl animate-in fade-in slide-in-from-bottom-2 duration-200 ${exportToast.type === 'success' ? 'bg-emerald-600 text-white' : 'bg-red-600 text-white'}`}>
+                    {exportToast.msg}
+                </div>,
+                document.body
             )}
         </div>
     );

@@ -1,0 +1,204 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`workflow YAML view (js-yaml dump) > renders a seed PSOP 1`] = `
+"id: a390eb76-b0d5-4731-ac22-7f097fdb974c
+name: IG1526A_AN_L4_Wireless_Energy_Efficiency_Optimization_Solution_Package
+description: >-
+  Auto-generated from SPG
+  IG1526A_AN_L4_Wireless_Energy_Efficiency_Optimization_Solution_Package.pdf,
+  chapter '5. Interaction Flow'
+created_at: '2026-10-15T07:25:34.111542Z'
+steps:
+  - name: step1
+    type: AllSuccess
+    subtasks:
+      - task_id: c79c48f1-ee48-43ae-9cea-a4886567b499
+        description: >-
+          Send RAN ES intent exploration request with business-level energy
+          saving requirements (energy consumption and UE throughput target
+          types)
+        agent: Energy Saving Intent Agent
+        skill: Intent Exploration Request
+        status: pending
+        binding: instance
+        role_version: null
+        binding_group: null
+    next:
+      - step: step2
+        condition: ''
+    layer: 0
+    context_from: null
+  - name: step2
+    type: AllSuccess
+    subtasks:
+      - task_id: d7be072c-10dc-4ed2-a983-4e53cd12814e
+        description: >-
+          Simulate and explore intent target values on the digital twin
+          considering current resources and system capabilities, and return the
+          best possible RAN ES intent target values
+        agent: RAN Energy Saving Agent
+        skill: RAN ES Intent Exploration
+        status: pending
+        binding: instance
+        role_version: null
+        binding_group: null
+    next:
+      - step: step3
+        condition: ''
+    layer: 0
+    context_from:
+      - step1
+  - name: step3
+    type: AllSuccess
+    subtasks:
+      - task_id: 5821ba67-17fd-4999-9686-5c9d271a6e91
+        description: >-
+          Generate the RAN ES intent content with per-frequency/RAT and
+          per-time-period throughput and energy saving targets based on the
+          exploration report and operator business requirements
+        agent: Energy Saving Intent Agent
+        skill: Intent Generation
+        status: pending
+        binding: instance
+        role_version: null
+        binding_group: null
+    next:
+      - step: step4
+        condition: ''
+    layer: 0
+    context_from:
+      - step2
+  - name: step4
+    type: AllSuccess
+    subtasks:
+      - task_id: c2c5b17b-60fd-46c8-bb77-d21c7a72a137
+        description: >-
+          Deliver the generated RAN ES intent to the RAN energy efficiency
+          optimization agent via the intent lifecycle management interface and
+          activate it
+        agent: Energy Saving Intent Agent
+        skill: Intent Delivery
+        status: pending
+        binding: instance
+        role_version: null
+        binding_group: null
+    next:
+      - step: step5
+        condition: ''
+    layer: 0
+    context_from:
+      - step3
+  - name: step5
+    type: AllSuccess
+    subtasks:
+      - task_id: a2c52da6-8db3-4728-a792-ad6aeff7e371
+        description: >-
+          Manage intent lifecycle: collect and validate RAN ES data from network
+          elements, analyze traffic load and performance, formulate and select
+          the best solution balancing service experience and energy consumption,
+          and configure ES policies on RAN NEs
+        agent: RAN Energy Saving Agent
+        skill: RAN ES Intent Lifecycle Management
+        status: pending
+        binding: instance
+        role_version: null
+        binding_group: null
+    next:
+      - step: step6
+        condition: ''
+    layer: 0
+    context_from:
+      - step4
+  - name: step6
+    type: AllSuccess
+    subtasks:
+      - task_id: f873b64c-9475-44a9-b51b-97342fa81c46
+        description: >-
+          Evaluate RAN ES effect and provide the intent fulfillment report with
+          fulfillment status, achieved values, recommended target values and NE
+          configuration modification info via the intent report interface
+        agent: RAN Energy Saving Agent
+        skill: RAN ES Intent Reporting
+        status: pending
+        binding: instance
+        role_version: null
+        binding_group: null
+    next:
+      - step: step7
+        condition: ''
+    layer: 0
+    context_from:
+      - step5
+  - name: step7
+    type: AllSuccess
+    subtasks:
+      - task_id: 616bc6de-3560-4af3-a44d-0f892529bdbb
+        description: >-
+          Perform cross-domain energy saving effect evaluation based on
+          fulfillment reports and KPIs from different RAN domains; decide
+          whether targets are met or intent adjustment is recommended
+        agent: Energy Saving Intent Agent
+        skill: Effect Evaluation
+        status: pending
+        binding: instance
+        role_version: null
+        binding_group: null
+    next:
+      - step: end
+        condition: ''
+    layer: 1
+    context_from:
+      - '*'
+tags:
+  - spg
+  - solution-package
+source: solution_package
+"
+`;
+
+exports[`workflow YAML view (js-yaml dump) > renders the values a workflow can carry 1`] = `
+"name: 无线节能优化
+description: |
+  line one
+  line two
+    indented
+looksLikeOtherTypes:
+  - '1'
+  - '1.0'
+  - '0x1F'
+  - '1e3'
+  - 'yes'
+  - 'no'
+  - 'null'
+  - '~'
+  - 'true'
+  - '2026-11-30'
+specialStarts:
+  - ': colon'
+  - '- dash'
+  - '#hash'
+  - '@at'
+  - '*star'
+  - '&amp'
+  - '!bang'
+  - '%pct'
+  - '|pipe'
+  - '>gt'
+numbers:
+  - 0
+  - 1.5
+  - -3
+  - 123456789012345
+empty:
+  list: []
+  map: {}
+  value: null
+nested:
+  a:
+    b:
+      c:
+        d:
+          - 1
+          - e: f
+"
+`;

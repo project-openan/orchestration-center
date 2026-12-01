@@ -21,9 +21,9 @@ import pytest
 
 from database.utils import user_store
 from database.utils.connection_provider import connection_scope
-from orchestrate.persistence.errors import StorageUnavailableError
+from orchestrate.persistence.errors import StorageError, StorageUnavailableError
 from orchestrate.server import auth
-from orchestrate.server.sql_sessions import shared_store
+from orchestrate.server.sql_sessions import LegacyAuthProvider, check_auth_schema, shared_store
 
 
 class Cursor:
@@ -35,6 +35,8 @@ class Cursor:
             sql.replace("%s", "?")
             .replace(" FOR UPDATE", "")
             .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin", "")
+            # MySQL null-safe equality (dialect.null_safe_equal) → SQLite's IS.
+            .replace(" <=> ", " IS ")
         )
         if sql == "BEGIN":
             # Serialize short transactions in the harness, including across
@@ -239,3 +241,141 @@ def test_session_can_be_validated_by_a_fresh_python_process(pair):
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
+
+
+def add_legacy_user(path, username="legacy", password="FirstPassword9!"):
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO users VALUES (?, ?, '', ?, ?, 'legacy')",
+            (username, user_store._hash_password(hashlib.sha256(password.encode()).hexdigest(), ""), "user", False),
+        )
+
+
+def test_check_auth_schema_marks_the_provider_ready(pair):
+    a, _, _ = pair
+    check_auth_schema(a.provider)
+    assert a.provider.shared_auth_ready is True
+
+
+def test_login_revision_defers_to_verified_snapshots(pair):
+    a, _, _ = pair
+    assert a.login_revision() is None
+
+
+def test_authenticate_unknown_user_fails_closed(pair):
+    a, _, _ = pair
+    assert a.authenticate("ghost", "FirstPassword9!") is None
+
+
+def test_authenticate_upgrades_legacy_scheme_rows(pair):
+    a, b, path = pair
+    add_legacy_user(path)
+    account = a.authenticate("legacy", "FirstPassword9!")
+    assert account and account["username"] == "legacy"
+    with sqlite3.connect(path) as conn:
+        row = conn.execute("SELECT password_hash, password_scheme FROM users WHERE username='legacy'").fetchone()
+    assert row[1] == user_store._CURRENT_PASSWORD_SCHEME
+    assert b.authenticate("legacy", "FirstPassword9!")
+
+
+def test_failed_scheme_upgrade_does_not_reject_a_valid_login(pair, monkeypatch):
+    a, _, path = pair
+    add_legacy_user(path)
+
+    def refused(*args, **kwargs):
+        raise StorageError("upgrade refused")
+
+    monkeypatch.setattr(user_store, "_upgrade_password_scheme", refused)
+    account = a.authenticate("legacy", "FirstPassword9!")
+    assert account and account["username"] == "legacy"
+
+
+def test_create_requires_a_credential_snapshot_and_a_known_account(pair):
+    a, _, path = pair
+    add_user(path)
+    with pytest.raises(HTTPException) as exc:
+        a.create("alice", "user")
+    assert exc.value.status_code == 401
+    with pytest.raises(HTTPException) as exc:
+        a.create("ghost", "user", credential_snapshot={})
+    assert exc.value.status_code == 401
+
+
+def test_identity_helpers_answer_from_the_shared_authority(pair):
+    a, b, path = pair
+    add_user(path)
+    token = issue(a)
+    assert b.identity("") is None
+    assert b.validate(token) is True
+    assert b.get_username(token) == "alice"
+    assert b.get_role(token) == "user"
+    assert b.get_username("bogus") is None
+
+
+def test_requires_password_change_reads_the_shared_users_row(pair):
+    a, b, path = pair
+    add_user(path, pending=True)
+    assert b.requires_password_change("alice") is True
+    assert b.requires_password_change("ghost") is False
+    assert b.change_password("alice", "FirstPassword9!", "SecondPassword9!")
+    assert b.requires_password_change("alice") is False
+
+
+def test_change_password_rejects_a_wrong_current_password(pair):
+    a, _, path = pair
+    add_user(path)
+    with pytest.raises(HTTPException) as exc:
+        a.change_password("alice", "WrongPassword9!", "SecondPassword9!")
+    assert exc.value.status_code == 401
+
+
+def test_revoke_user_invalidates_all_sessions(pair):
+    a, b, path = pair
+    add_user(path)
+    token = issue(a)
+    b.revoke_user("alice")
+    assert a.identity(token) is None
+    b.revoke_user("ghost")  # unknown accounts revoke nothing and raise nothing
+
+
+def test_unknown_account_mutations_fail_softly(pair):
+    a, b, _ = pair
+    assert b.update_password("ghost", "Whatever9!") is False
+    assert b.delete_account("ghost") is False
+
+
+def test_unexpected_failures_map_to_storage_errors(pair, monkeypatch):
+    a, b, path = pair
+    add_user(path)
+    token = issue(a)
+
+    def boom(self):
+        raise RuntimeError("synthetic outage")
+
+    monkeypatch.setattr(Connection, "commit", boom)
+    with pytest.raises(StorageError) as exc:
+        a.identity(token)
+    assert "Shared account session operation" in str(exc.value)
+
+    monkeypatch.setattr(Connection, "rollback", boom)
+    with pytest.raises(StorageError) as exc:
+        b.identity(token)
+    assert "Shared account session operation" in str(exc.value)
+
+
+def test_subject_authorized_rejects_invalid_inputs(pair):
+    a, _, _ = pair
+    assert a.subject_authorized("", "user") is False
+    assert a.subject_authorized("any-generation", "root") is False
+
+
+def test_legacy_provider_keeps_its_own_connection_source():
+    handed_out = []
+    provider = LegacyAuthProvider("postgresql", lambda: handed_out.append(1) or None)
+    with pytest.raises(StorageUnavailableError):
+        provider.connection()
+    assert handed_out == [1]
+
+    borrowed = object()
+    provider = LegacyAuthProvider("postgresql", lambda: borrowed)
+    assert provider.connection() is borrowed

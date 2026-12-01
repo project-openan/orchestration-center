@@ -2,12 +2,15 @@
 # All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""HTTP translation shared by internal and public role generation routes."""
+"""Shared capability loading, validation and persistence for generation routes."""
 
+import anyio
 from fastapi import HTTPException
+
 from orchestrate.core.model.psop import PSOP
+from orchestrate.core.shared_handlers import SharedHandlers
 from orchestrate.core.role_generation import (
-    RoleGenerationError, assemble_role_workflow, load_generation_context, validate_current_catalog,
+    RoleGenerationError, validate_generated_role_workflow, load_generation_context, validate_current_catalog,
     GenerationOptions, RoleGenerationContext, generation_stage,
 )
 
@@ -21,11 +24,26 @@ def role_arguments(context: RoleGenerationContext | None) -> dict:
     return {} if context is None else {"binding": "role", "role_context": context}
 
 
+async def generate_text_workflow(plan, *, context, cards, source=None, user_intent=None):
+    """Plan, validate and persist an intent or a prepared procedure."""
+    def generate_and_save():
+        workflow = plan(cards, **role_arguments(context))
+        if source is not None:
+            workflow.source = source
+        if user_intent is not None:
+            workflow.user_intent = user_intent
+        validate_before_save(workflow, context)
+        SharedHandlers.save_psop().handle(workflow)
+        return workflow
+
+    return await anyio.to_thread.run_sync(generate_and_save, abandon_on_cancel=False)
+
+
 def validate_before_save(workflow: PSOP, context: RoleGenerationContext | None) -> None:
     if context is None:
         return
     with generation_stage(context, "validate_save"):
-        assemble_role_workflow(workflow.model_dump(mode="json"), context)
+        validate_generated_role_workflow(workflow, context)
         validate_current_catalog(context)
 
 

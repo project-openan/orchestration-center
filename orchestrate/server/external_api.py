@@ -42,7 +42,13 @@ from typing import Any, Optional
 
 import anyio
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile, Depends
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import Response
+
+from orchestrate.server.execution_observation_api import reporting_source
+from orchestrate.server.execution_observation_api import enabled as observation_enabled
+from orchestrate.server.execution_observation_api import merge_observed_records, observed_detail
+from orchestrate.persistence.execution_observation import observation_store_for_read, psop_revision
 from loguru import logger
 from pydantic import BaseModel, Field, ValidationError
 
@@ -52,19 +58,22 @@ from orchestrate.handlers.dispatch import get_storage_handler
 from orchestrate.persistence.errors import StorageError
 from orchestrate.server.storage_error_response import storage_http_exception
 from common.custom.interface_type import InterfaceType
-from orchestrate.core.intent_psop_generator import IntentPsopGenerator
 from orchestrate.core.role_generation import GenerationOptions, RoleGenerationError, RoleGenerationServiceError
-from orchestrate.server.generation_support import prepare_generation, role_arguments, validate_before_save, generation_http_exception
+from orchestrate.server.generation_support import (
+    generate_text_workflow, generation_http_exception, prepare_generation,
+)
 from orchestrate.core.model.preflow import PreFlow
 from orchestrate.core.model.psop import PSOP
-from orchestrate.core.psop_generator import PsopGenerator
+from orchestrate.core.psop_generator import PsopGenerator, WorkflowGeneratorError
 from orchestrate.core.shared_handlers import SharedHandlers
 from orchestrate.runtime.instance_projection import ResolutionRequest, bind_resolution_identity
 from orchestrate.server.sse_executor import dispatch_intent_sse
 from orchestrate.server.response_utils import ok, created, get_agent_cards
 from orchestrate.server.middleware import RateLimiter
-from orchestrate.solution_package.parse_flow import SolutionPackageParser
-from orchestrate.solution_package.vision_generation import FLOW_CHAPTER, parse_visual_chapter, vision_profile
+from orchestrate.persistence import current_context
+from orchestrate.solution_package.manager import SolutionPackageManager
+from orchestrate.solution_package.parse_flow import ChapterNotFoundError, PDFParsingError, SolutionPackageParser
+from orchestrate.solution_package.vision_generation import FLOW_CHAPTER, parse_spg_chapter
 from common.util.config_util import get_conf
 
 router = APIRouter(prefix="/api/v1")
@@ -125,6 +134,10 @@ async def orchestrate_sop(
     catalog_version: Optional[str] = Form(None),
     _: Any = Depends(RateLimiter(config, "sop_orchestrate"))
 ):
+    return await generate_sop(request, file=file, name=name, binding=binding, catalog_version=catalog_version)
+
+
+async def generate_sop(request, *, file=None, name=None, binding=None, catalog_version=None, store_package=False):
     """
     SOP-based orchestration.
 
@@ -142,10 +155,10 @@ async def orchestrate_sop(
         acquired = True
 
         sop_text = ""
-        visual = False
-        pdf_source = False
         workflow_name = name
         body = None
+        package = None
+        pdf_source = False
 
         content_type = request.headers.get("content-type", "")
         if "application/json" in content_type:
@@ -159,9 +172,10 @@ async def orchestrate_sop(
                 raise HTTPException(status_code=422, detail="Invalid generation options") from error
             body = SOPOrchestrateRequest.model_validate(raw_body)
         else:
+            if binding is None or (isinstance(binding, str) and not binding.strip()):
+                binding = "instance"
             try:
-                options = GenerationOptions(
-                    binding=binding if binding is not None else "instance", catalog_version=catalog_version)
+                options = GenerationOptions(binding=binding, catalog_version=catalog_version)
             except ValidationError as error:
                 raise HTTPException(status_code=422, detail="Invalid generation options") from error
 
@@ -186,25 +200,21 @@ async def orchestrate_sop(
                     with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp:
                         tmp_file_path = tmp.name
                         tmp.write(content)
-                    visual = vision_profile() is not None
-                    if visual:
-                        _, pre_md = await anyio.to_thread.run_sync(parse_visual_chapter, tmp_file_path)
-                    else:
-                        pre_md = SolutionPackageParser().parse_pdf_chapter(tmp_file_path, FLOW_CHAPTER)
-                    if not pre_md:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="Chapter '5. Interaction Flow' not found in PDF"
+                    sop_text = await anyio.to_thread.run_sync(parse_spg_chapter, tmp_file_path)
+                    if not sop_text or not sop_text.strip():
+                        raise HTTPException(status_code=400, detail=f"SPG chapter not found: {FLOW_CHAPTER}")
+                    if store_package:
+                        chapters = await anyio.to_thread.run_sync(
+                            SolutionPackageParser().extract_all_chapters, tmp_file_path,
                         )
-                    sop_text = pre_md
-                    workflow_name = workflow_name or filename
-                except HTTPException:
-                    raise
-                except ValueError as e:
-                    raise HTTPException(status_code=400, detail=f"PDF parsing failed: {e}")
-                except Exception as e:
-                    logger.error(f"PDF parsing failed: {e}")
-                    raise HTTPException(status_code=500, detail=f"PDF parsing failed: {e}")
+                        chapter = SolutionPackageParser.select_chapter_title(chapters, FLOW_CHAPTER)
+                        if chapter:
+                            chapters[chapter] = sop_text
+                        package = SolutionPackageManager(documents=current_context().documents, seed_on_init=False)
+                        await anyio.to_thread.run_sync(package.store_solution_package, filename, chapters)
+                    workflow_name = name or filename
+                except ValueError as error:
+                    raise HTTPException(status_code=400, detail=f"PDF parsing failed: {error}") from error
                 finally:
                     if tmp_file_path and os.path.exists(tmp_file_path):
                         os.unlink(tmp_file_path)
@@ -222,24 +232,28 @@ async def orchestrate_sop(
 
         agent_cards = [] if context else await get_agent_cards()
         preflow = PreFlow(name=workflow_name or "SOP Workflow", steps_md=sop_text)
-        generator = PsopGenerator()
-        generation_options = role_arguments(context)
-        if visual:
-            generation_options["visual_spg"] = True
-        # 同步 LLM 调用(分钟级),卸载到线程避免阻塞事件循环
-        psop = await anyio.to_thread.run_sync(
-            partial(generator.generate_psop_workflow, preflow, agent_cards, **generation_options), abandon_on_cancel=False,
+        psop = await generate_text_workflow(
+            partial(PsopGenerator().generate_from_sop_text, preflow),
+            cards=agent_cards, context=context,
+            source="solution_package" if package else None,
+            user_intent=None if pdf_source else sop_text[:200],
         )
-        psop.user_intent = None if pdf_source else sop_text[:200]
-        psop.related_preflow = preflow.id
-
-        await anyio.to_thread.run_sync(validate_before_save, psop, context)
-        SharedHandlers.save_psop().handle(psop)
+        if package:
+            try:
+                await anyio.to_thread.run_sync(package.link_workflow, filename, psop.id, options.binding)
+            except Exception as error:
+                logger.warning("Failed to link generated workflow to solution package: {}", error)
         return created(data=psop.model_dump(), message="PSOP generated and saved")
     except anyio.WouldBlock:
         raise HTTPException(status_code=503, detail="Server is busy")
     except HTTPException:
         raise
+    except ChapterNotFoundError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except PDFParsingError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+    except WorkflowGeneratorError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     except (RoleGenerationError, RoleGenerationServiceError) as error:
         raise generation_http_exception(error) from error
     except StorageError as e:
@@ -273,16 +287,10 @@ async def orchestrate_intent(
         acquired = True
         context = await anyio.to_thread.run_sync(partial(prepare_generation, body, "external_intent"))
         agent_cards = [] if context else await get_agent_cards()
-        generator = IntentPsopGenerator()
-        # 同步 LLM 调用(分钟级),卸载到线程避免阻塞事件循环
-        psop = await anyio.to_thread.run_sync(
-            partial(generator.generate_psop_from_intent, body.intent,
-                    agent_cards, body.name, **role_arguments(context)),
-            abandon_on_cancel=False,
+        psop = await generate_text_workflow(
+            partial(PsopGenerator().generate_from_intent, body.intent, workflow_name=body.name),
+            cards=agent_cards, context=context, source="ai_intent",
         )
-
-        await anyio.to_thread.run_sync(validate_before_save, psop, context)
-        SharedHandlers.save_psop().handle(psop)
         return created(data=psop.model_dump(), message="PSOP generated and saved")
     except anyio.WouldBlock:
         raise HTTPException(status_code=503, detail="Server is busy")
@@ -290,6 +298,8 @@ async def orchestrate_intent(
         raise
     except (RoleGenerationError, RoleGenerationServiceError) as error:
         raise generation_http_exception(error) from error
+    except WorkflowGeneratorError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     except StorageError as e:
         raise storage_http_exception(e) from e
     except Exception as e:
@@ -306,6 +316,8 @@ async def orchestrate_intent(
 @router.get("/orchestrate/psop/{psop_id}")
 async def get_psop(
     psop_id: str,
+    request: Request,
+    revision: str | None = Query(None, pattern=r"^[0-9a-f]{64}$"),
     _: Any = Depends(RateLimiter(config, "get_workflow"))
 ):
     """
@@ -314,10 +326,34 @@ async def get_psop(
     Returns the complete PSOP including all steps, tasks, and conditions.
     """
     try:
+        archive_enabled = observation_enabled()
+        if revision is not None and archive_enabled:
+            version = await run_in_threadpool(lambda: observation_store_for_read().version(psop_id, revision))
+            if version is None:
+                raise HTTPException(status_code=404, detail="PSOP revision not found")
+            source = reporting_source(getattr(request.state, "machine_identity", None))
+            if source is not None:
+                version["execution_reporting_source"] = source
+            return ok(data=version)
         retrieval = SharedHandlers.retrieval()
         psop = retrieval.get_psop_by_id(psop_id)
         if not psop:
             raise HTTPException(status_code=404, detail=f"PSOP {psop_id} not found")
+        if revision is not None:
+            if psop_revision(psop) != revision:
+                raise HTTPException(status_code=404, detail="PSOP revision not found")
+            return ok(data=psop.model_dump() | {"revision": revision})
+        if archive_enabled:
+            try:
+                published = await run_in_threadpool(lambda: observation_store_for_read().published_revision(psop))
+            except Exception as exc:
+                logger.warning("Could not look up the current PSOP revision ({})", type(exc).__name__)
+                published = None
+            data = psop.model_dump() | {"revision": published}
+            source = reporting_source(getattr(request.state, "machine_identity", None))
+            if source is not None and published is not None:
+                data["execution_reporting_source"] = source
+            return ok(data=data)
         return ok(data=psop.model_dump(), message=f"PSOP {psop_id} retrieved")
     except HTTPException:
         raise
@@ -396,6 +432,7 @@ async def search_workflows(
 async def execute_workflow(
     request: Request,
     body: ExecuteRequest,
+    target_agent: str | None = None,
     lang: str = Query(None, description="Language for agent responses (zh/en)"),
     _: Any = Depends(RateLimiter(config, "ext_execute_auto"))
 ):
@@ -431,7 +468,7 @@ async def execute_workflow(
         bind_resolution_identity(resolution_request, request)
         return await dispatch_intent_sse(
             agent_cards, body.task, lang=lang, semaphore=execute_semaphore,
-            resolution_request=resolution_request, request=request,
+            target_agent=target_agent, resolution_request=resolution_request, request=request,
         )
     except anyio.WouldBlock:
         raise HTTPException(status_code=503, detail="Server is busy")
@@ -452,6 +489,7 @@ async def execute_psop_by_id(
     request: Request,
     psop_id: str,
     user_intent: str = Query(None, description="Runtime user intent for context injection"),
+    target_agent: str | None = None,
     lang: str = Query(None, description="Language for agent responses (zh/en)"),
     scope: str = Query(None, description="Execution scope tenant/site/business_object for role resolution"),
     authorized_instances: str = Query(None, description="Comma-separated instance IDs authorized for this execution"),
@@ -490,7 +528,7 @@ async def execute_psop_by_id(
         bind_resolution_identity(resolution_request, request)
         return await dispatch_intent_sse(
             await get_agent_cards(), intent, lang=lang, semaphore=execute_semaphore,
-            psop=psop, resolution_request=resolution_request, request=request,
+            psop=psop, target_agent=target_agent, resolution_request=resolution_request, request=request,
         )
     except anyio.WouldBlock:
         raise HTTPException(status_code=503, detail="Server is busy")
@@ -520,6 +558,7 @@ async def list_executions(
     try:
         handler = get_storage_handler(InterfaceType.LIST_EXECUTION_RECORDS)
         records = handler.handle()
+        records = await run_in_threadpool(merge_observed_records, records)
         from orchestrate.server.durable_api import history_visible
         records = [record for record in records
                    if await asyncio.to_thread(history_visible, record.get("execution_id"), request)]
@@ -542,6 +581,9 @@ async def get_execution(
     Get execution result by execution ID.
     """
     try:
+        observed = await run_in_threadpool(observed_detail, execution_id)
+        if observed is not None:
+            return ok(data=observed)
         from orchestrate.server.durable_api import history_visible
         if not await asyncio.to_thread(history_visible, execution_id, request):
             raise HTTPException(404, "Execution not found")

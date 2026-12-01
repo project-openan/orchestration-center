@@ -29,14 +29,22 @@ from typing import Optional, List, Any, Dict
 import anyio
 import httpx
 from a2a.types import AgentCard
+from starlette.concurrency import run_in_threadpool
+
+from orchestrate.persistence.execution_observation import observation_store
+from orchestrate.server.execution_observation_api import (
+    enabled as observation_enabled, merge_observed_records, observed_detail,
+    router as observation_router,
+)
 from fastapi import FastAPI, APIRouter, UploadFile, File, HTTPException, Request, Depends, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from google.protobuf.json_format import Parse, MessageToDict
 from loguru import logger
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette import status
+from starlette.datastructures import UploadFile as FormUploadFile
 from starlette.responses import Response
 
 from common.config import (
@@ -57,29 +65,37 @@ from orchestrate.agentcard_loader import _normalize_agent_dict
 from common.log.audit_logger import audit_logger, OperationObject, OperationName, LogLevel, OperationResult
 from common.util.config_util import get_conf
 from orchestrate.persistence import current_context
-from orchestrate.persistence.errors import StorageError
+from orchestrate.persistence.errors import RoleReferenceError, StorageError
 from orchestrate.server.storage_error_response import storage_http_exception
 from common.util.password_hash import FILE_HASH_PREFIX, hash_password
 from orchestrate.core.model.preflow import PreFlow
 from orchestrate.core.model.psop import PSOP
 from orchestrate.core.bpmn_converter import psop_to_bpmn, bpmn_content_disposition
 from orchestrate.core.persistence import WorkflowStorageError
-from orchestrate.server.external_api import router as external_router
+from orchestrate.server.external_api import generate_sop, router as external_router
 from orchestrate.server.account_api import router as account_router
+from orchestrate.runtime.instance_projection import bind_resolution_identity
+from orchestrate.server.role_execution_api import resolution_request_from_query
+from orchestrate.server.role_execution_api import router as role_execution_router
 from orchestrate.server.account_auth import AccountLogin, authenticate_account, verify_access_password
 from orchestrate.server.sandbox_api import sandbox_router, sandbox_service
 from orchestrate.core.psop_generator import PsopGenerator, WorkflowGeneratorError
-from orchestrate.core.intent_psop_generator import IntentPsopGenerator
 from orchestrate.core.workflow_search_result import WorkflowSearchResult
 from orchestrate.server.middleware import ConnectionLimitMiddleware, TimeoutMiddleware, RateLimiter, LoginRateLimiter
 from orchestrate.core.shared_handlers import SharedHandlers
+from orchestrate.core.role_generation import GenerationOptions, RoleGenerationError, RoleGenerationServiceError, load_generation_context
+from orchestrate.server.generation_support import (
+    generate_text_workflow, generation_http_exception, prepare_generation,
+)
 from orchestrate.solution_package.parse_flow import SolutionPackageParser
 from orchestrate.solution_package.manager import SolutionPackageManager
 from orchestrate.server.auth import (
     is_auth_enabled,
     get_session_store,
     auth_middleware,
+    create_account_session,
     require_admin,
+    require_admin_when_authenticated,
     mark_must_change_password,
     clear_must_change_password,
     username_must_change_password,
@@ -134,6 +150,8 @@ async def _setup_exception_handler():
             return
         loop.default_exception_handler(context)
     loop.set_exception_handler(_handler)
+    from orchestrate.persistence.execution_observation import backfill_psop_revisions
+    await asyncio.to_thread(backfill_psop_revisions)
 
 @app.on_event("shutdown")
 async def _cleanup_resources():
@@ -236,14 +254,14 @@ app.middleware("http")(auth_middleware)
 
 # ──── Request models ────
 
-class PlanRequest(BaseModel):
+class PlanRequest(GenerationOptions):
     preflow: dict = Field(..., description="PreFlow model JSON")
-    agent_cards: List[dict] = Field(..., description="AgentCard list JSON")
+    agent_cards: List[dict] = Field(default_factory=list, description="AgentCard list JSON")
 
 class SavePSOPRequest(BaseModel):
     psop: dict = Field(..., description="PSOP model JSON")
 
-class IntentRequest(BaseModel):
+class IntentRequest(GenerationOptions):
     user_intent: str = Field(..., min_length=1, max_length=10000, description="Natural language intent description")
     workflow_name: Optional[str] = Field(None, description="Optional workflow name")
 
@@ -287,7 +305,7 @@ async def login(request: LoginRequest, response: Response, http_request: Request
         raise storage_http_exception(exc) from exc
     role = user.get("role", "user")
     must_change = user.get("must_change_password", False)
-    token, ttl = store.create(user["username"], role, login_revision=revision)
+    token, ttl = create_account_session(store, user, revision)
     if must_change:
         mark_must_change_password(user["username"])
     else:
@@ -334,8 +352,10 @@ async def logout(request: Request, response: Response):
 async def auth_check(request: Request):
     conf = get_conf()
     registration_enabled = _registration_enabled(conf)
+    single_account = not current_context().has_users
     if not is_auth_enabled():
-        return ok(data={"auth_required": False, "registration_enabled": registration_enabled})
+        return ok(data={"auth_required": False, "registration_enabled": registration_enabled,
+                        "single_account": single_account})
     token = extract_token(request)
     if token and get_session_store().validate(token):
         username = get_session_store().get_username(token)
@@ -343,9 +363,12 @@ async def auth_check(request: Request):
             "auth_required": True, "authenticated": True, "username": username,
             "role": get_session_store().get_role(token),
             "registration_enabled": registration_enabled,
+            "single_account": single_account,
             "must_change_password": username_must_change_password(username),
         })
-    return ok(data={"auth_required": True, "authenticated": False, "registration_enabled": registration_enabled})
+    return ok(data={"auth_required": True, "authenticated": False,
+                    "registration_enabled": registration_enabled,
+                    "single_account": single_account})
 
 @router.get("/auth/users")
 async def list_users_endpoint(_: Any = Depends(require_admin)):
@@ -464,16 +487,23 @@ all_psop_semaphore = anyio.Semaphore(int(config.get(FLOW_CTL_PARALLEL_ALL_PSOPS,
 @router.get("/workflows")
 async def list_workflows(
     limit: int = Query(10, ge=1, le=100, description="Max workflows to return"),
+    offset: int = Query(0, ge=0, description="Number of workflows to skip"),
     _: Any = Depends(RateLimiter(config, "list_workflows"))
 ):
     acquired = False
     try:
         all_psop_semaphore.acquire_nowait()
         acquired = True
-        logger.info(f"Listing workflows: limit={limit}")
-        recent_workflows = SharedHandlers.retrieval().list_recent_workflows(limit=limit, workflow_type='psop')
+        logger.info(f"Listing workflows: limit={limit}, offset={offset}")
+        rows = SharedHandlers.retrieval().list_recent_workflows(
+            limit=limit + 1, workflow_type='psop', offset=offset)
+        has_more = len(rows) > limit
+        recent_workflows = rows[:limit]
         logger.info(f"Retrieved {len(recent_workflows)} workflows")
-        return ok(data=[wf.to_dict() for wf in recent_workflows])
+        return {
+            **ok(data=[wf.to_dict() for wf in recent_workflows]),
+            "pagination": {"offset": offset, "limit": limit, "has_more": has_more},
+        }
     except anyio.WouldBlock:
         raise HTTPException(status_code=503, detail="Server is busy")
     except HTTPException:
@@ -688,12 +718,25 @@ async def parse_pdf(
         )
         if not chapters_md:
             raise HTTPException(status_code=400, detail="No chapters found in PDF")
-        # 全量章节落库,供解决方案中心列表/详情使用
-        if not solution_package_manager.store_solution_package(filename, chapters_md):
-            logger.warning(f"Failed to store solution package for {filename}")
-        pre_md = chapters_md.get("5. Interaction Flow")
-        if not pre_md:
+        # The flow chapter is numbered by release ("5." and "6." both occur); only persist
+        # the package once the required chapter is present, so a rejected import leaves no
+        # partial record behind.
+        flow_title = next(
+            (title for title in chapters_md
+             if re.fullmatch(r"\d+\.\s*Interaction Flow", str(title).strip(), re.IGNORECASE)),
+            None,
+        )
+        if not flow_title:
             raise HTTPException(status_code=400, detail="Chapter '5. Interaction Flow' not found in PDF")
+        pre_md = chapters_md[flow_title]
+        try:
+            stored = solution_package_manager.store_solution_package(filename, chapters_md)
+        except StorageError as e:
+            logger.warning(f"Failed to store solution package for {filename}")
+            raise HTTPException(status_code=503, detail="Solution package storage unavailable") from e
+        if not stored:
+            logger.warning(f"Failed to store solution package for {filename}")
+            raise HTTPException(status_code=503, detail="Solution package storage unavailable")
 
         logger.info(f"PDF chapter extracted (markdown, {len(pre_md)} chars):\n{pre_md}")
 
@@ -751,7 +794,7 @@ async def delete_solution_package(
 
 plan_semaphore = anyio.Semaphore(int(config.get(FLOW_CTL_PARALLEL_PLAN, 10)))
 
-@router.post("/generate-from-preflow")
+@router.post("/generate-from-preflow", deprecated=True)
 async def generate_from_preflow(
     request: PlanRequest,
     _: Any = Depends(RateLimiter(config, "generate_from_preflow"))
@@ -761,24 +804,20 @@ async def generate_from_preflow(
         plan_semaphore.acquire_nowait()
         acquired = True
         preflow_name = request.preflow.get("name", "unknown")
-        preflow_steps_md = request.preflow.get("steps_md", "")
-        logger.info(f"Generating PSOP from PreFlow: {preflow_name}, agents={len(request.agent_cards)}")
-        logger.info(f"PreFlow steps_md ({len(preflow_steps_md)} chars):\n{preflow_steps_md}")
+        context = await anyio.to_thread.run_sync(prepare_generation, request, "internal_preflow")
+        cards = []
+        if context is None:
+            cards = ([Parse(json.dumps(card), AgentCard()) for card in request.agent_cards]
+                     if request.agent_cards else await get_agent_cards())
 
-        generator = PsopGenerator()
-        # 串行多次同步 LLM 调用(分钟级),卸载到线程避免阻塞事件循环
-        workflow = await anyio.to_thread.run_sync(
-            generator.generate_psop_workflow,
-            PreFlow.model_validate(request.preflow),
-            [Parse(json.dumps(card), AgentCard()) for card in request.agent_cards],
-            abandon_on_cancel=False,
+        workflow = await generate_text_workflow(
+            partial(PsopGenerator().generate_from_sop_text, PreFlow.model_validate(request.preflow)),
+            cards=cards, context=context, source="solution_package",
         )
-        workflow.source = "solution_package"
-        SharedHandlers.save_psop().handle(workflow)
         logger.info(f"PSOP generated: id={workflow.id}, steps={len(workflow.steps)}")
         # 回链:方案包 → 本次生成的工作流,方案包列表页据此展示 Workflow 入口
         try:
-            solution_package_manager.link_workflow(preflow_name, workflow.id)
+            solution_package_manager.link_workflow(preflow_name, workflow.id, request.binding)
         except Exception as link_error:
             logger.warning(f"Failed to link workflow to solution package '{preflow_name}': {link_error}")
         audit_logger.audit({
@@ -793,6 +832,8 @@ async def generate_from_preflow(
         raise HTTPException(status_code=503, detail="Server is busy")
     except HTTPException:
         raise
+    except (RoleGenerationError, RoleGenerationServiceError) as error:
+        raise generation_http_exception(error) from error
     except WorkflowGeneratorError as e:
         # Business condition: the solution package references tasks no
         # registered agent can perform. 422 lets the UI show the unmatched
@@ -808,9 +849,28 @@ async def generate_from_preflow(
         if acquired:
             plan_semaphore.release()
 
+@router.get("/role-catalog")
+async def get_role_catalog(
+    catalog_version: str = Query(None, description="Exact approved catalog release"),
+    _: Any = Depends(RateLimiter(config, "role_catalog")),
+):
+    """Approved-only role/skill display projection for the designer."""
+    try:
+        context = await anyio.to_thread.run_sync(
+            partial(load_generation_context, catalog_version, entry="role_catalog"))
+        return ok(data=context.projection())
+    except RoleGenerationError as error:
+        raise generation_http_exception(error) from error
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Role catalog display failed: {e}")
+        raise HTTPException(status_code=500, detail="Role catalog unavailable")
+
+
 generate_semaphore = anyio.Semaphore(int(config.get(FLOW_CTL_PARALLEL_GENERATE_PSOP, 10)))
 
-@router.post("/generate-from-intent")
+@router.post("/generate-from-intent", deprecated=True)
 async def generate_from_intent(
     request: IntentRequest,
     _: Any = Depends(RateLimiter(config, "generate_from_intent"))
@@ -821,47 +881,37 @@ async def generate_from_intent(
         acquired = True
         logger.info("Generating PSOP from intent (length={})", len(request.user_intent))
 
-        agent_cards_raw = [MessageToDict(card, preserving_proto_field_name=False) for card in await get_agent_cards()]
-        if not agent_cards_raw:
+        context = await anyio.to_thread.run_sync(prepare_generation, request, "internal_intent")
+        cards = [] if context else await get_agent_cards()
+        if context is None and not cards:
             raise HTTPException(status_code=404, detail="No available AgentCards found")
-
-        generator = IntentPsopGenerator()
-        # 同步 LLM 调用(分钟级),卸载到线程避免阻塞事件循环
-        psop = await anyio.to_thread.run_sync(
-            partial(
-                generator.generate_psop_from_intent,
-                user_intent=request.user_intent,
-                agent_cards=[Parse(json.dumps(agent), AgentCard()) for agent in agent_cards_raw],
-                workflow_name=request.workflow_name,
-            ),
-            abandon_on_cancel=False,
+        psop = await generate_text_workflow(
+            partial(PsopGenerator().generate_from_intent, request.user_intent, workflow_name=request.workflow_name),
+            cards=cards, context=context, source="ai_intent",
         )
-        psop.source = "ai_intent"
-        logger.info(f"PSOP generated from intent: id={psop.id}, steps={len(psop.steps)}")
-
-        try:
-            SharedHandlers.save_psop().handle(psop)
-            logger.info(f"PSOP auto-saved: {psop.id}")
-            audit_logger.audit({
-                'object_name': OperationObject.PSOP,
-                'operation_name': OperationName.SAVE_PSOP,
-                'level': LogLevel.MINOR,
-                'result': OperationResult.SUCCESS,
-                'details': {"id": psop.id, "name": psop.name, "steps_count": len(psop.steps)},
-            })
-        except Exception as save_error:
-            logger.warning(f"Auto-save failed (non-fatal): {save_error}")
-
+        audit_logger.audit({
+            'object_name': OperationObject.PSOP,
+            'operation_name': OperationName.SAVE_PSOP,
+            'level': LogLevel.MINOR,
+            'result': OperationResult.SUCCESS,
+            'details': {"id": psop.id, "name": psop.name, "steps_count": len(psop.steps)},
+        })
         return ok(data=psop.model_dump())
     except anyio.WouldBlock:
         raise HTTPException(status_code=503, detail="Server is busy")
     except HTTPException:
         raise
+    except (RoleGenerationError, RoleGenerationServiceError) as error:
+        raise generation_http_exception(error) from error
     except WorkflowGeneratorError as e:
         # Business condition: the intent's tasks cannot be matched to any
         # registered agent skill.
         logger.warning(f"Intent generation cannot match agents: {e}")
         raise HTTPException(status_code=422, detail=str(e))
+    except RoleReferenceError as e:
+        message = str(e)
+        code = message.split(":", 1)[0].strip() if message[:1].isupper() else "ROLE_REFERENCE_INVALID"
+        raise HTTPException(status_code=422, detail={"code": code, "message": message}) from e
     except StorageError as e:
         raise storage_http_exception(e) from e
     except Exception as e:
@@ -870,6 +920,48 @@ async def generate_from_intent(
     finally:
         if acquired:
             generate_semaphore.release()
+
+
+@router.post("/generate-psop")
+async def generate_psop(request: Request, _: Any = Depends(RateLimiter(config, "generate_from_intent"))):
+    """Generate a PSOP from a PDF upload or a JSON intent/PreFlow."""
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type == "multipart/form-data":
+        async with request.form() as form:
+            file = form.get("file")
+            if form.get("source") != "spg_pdf" or not isinstance(file, FormUploadFile):
+                raise HTTPException(status_code=422, detail="Expected an SPG PDF upload")
+            if not (file.filename or "").lower().endswith(".pdf"):
+                raise HTTPException(status_code=400, detail="SPG upload must be a PDF")
+            name = form.get("name")
+            if name is not None and not isinstance(name, str):
+                raise HTTPException(status_code=422, detail="Workflow name must be text")
+            result = await generate_sop(
+                request, file=file, binding=form.get("binding"), catalog_version=form.get("catalog_version"),
+                name=name, store_package=True,
+            )
+            return ok(data=result["data"], message=result["message"])
+    if content_type != "application/json":
+        raise HTTPException(status_code=415, detail="Expected JSON or multipart form data")
+    try:
+        payload = await request.json()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from error
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Expected a generation request object")
+    options = {key: payload[key] for key in ("binding", "catalog_version") if key in payload}
+    try:
+        if payload.get("source") == "intent":
+            intent = IntentRequest(user_intent=payload.get("input"), workflow_name=payload.get("name"), **options)
+            return await generate_from_intent(intent)
+        if payload.get("source") == "preflow":
+            preflow = PreFlow.model_validate(payload.get("input"))
+            if payload.get("name") is not None:
+                preflow = PreFlow.model_validate({**preflow.model_dump(), "name": payload["name"]})
+            return await generate_from_preflow(PlanRequest(preflow=preflow.model_dump(), **options))
+    except ValidationError as error:
+        raise HTTPException(status_code=422, detail="Invalid PSOP generation request") from error
+    raise HTTPException(status_code=422, detail="Expected intent or preflow as the generation source")
 
 retrieve_semaphore = anyio.Semaphore(int(config.get(FLOW_CTL_PARALLEL_RETRIEVE_PSOP, 10)))
 
@@ -1199,10 +1291,19 @@ execute_semaphore = anyio.Semaphore(int(config.get(FLOW_CTL_PARALLEL_START_PROCE
 
 @router.get("/execute")
 async def execute_workflow(
+    request: Request,
     psop_id: str = Query(..., description="PSOP workflow ID to execute"),
     user_intent: str = Query(None, description="Runtime user intent for context injection"),
     target_agent: str = Query(None, description="Target host agent name to dispatch to"),
     lang: str = Query(None, description="Language for agent responses (zh/en)"),
+    scope: str = Query(None, description="Execution scope tenant/site/business_object for role resolution"),
+    authorized_instances: str = Query(None, description="Comma-separated instance IDs authorized for this execution"),
+    caller_id: str = Query(None, deprecated=True,
+                           description="Compatibility input, ignored; authenticated identity is recorded"),
+    task_overrides: str = Query(None, description="JSON object task_id -> instance_id for manual role re-selection"),
+    group_overrides: str = Query(
+        None, description="JSON object binding_group -> instance_id for manual group re-selection"),
+    tie_break: str = Query(None, description="Equal-priority policy: error (default) or instance_id"),
     _: Any = Depends(RateLimiter(config, "start_process_stream"))
 ):
     if not psop_id:
@@ -1218,9 +1319,14 @@ async def execute_workflow(
         agent_cards = await get_agent_cards()
 
         intent = user_intent or psop.name or psop_id
+        resolution_request = resolution_request_from_query(
+            scope, authorized_instances, caller_id, task_overrides, group_overrides, tie_break,
+        )
+        bind_resolution_identity(resolution_request, request)
         return await dispatch_intent_sse(
             agent_cards, intent, target_agent=target_agent, lang=lang,
             semaphore=execute_semaphore, psop=psop,
+            resolution_request=resolution_request, request=request,
         )
     except anyio.WouldBlock:
         raise HTTPException(status_code=503, detail="Server is busy")
@@ -1236,6 +1342,7 @@ dispatch_semaphore = anyio.Semaphore(int(config.get(FLOW_CTL_PARALLEL_START_PROC
 
 @router.get("/dispatch")
 async def dispatch_to_agent(
+    request: Request,
     intent: str = Query(..., description="Natural language intent to dispatch"),
     agent_name: str = Query(..., description="Target host agent name (must be registered)"),
     lang: Optional[str] = Query(None, description="Language hint (zh/en)"),
@@ -1262,7 +1369,7 @@ async def dispatch_to_agent(
         logger.info(f"Dispatching to {agent_name} via OrchestrationEngine (slim channel)")
         return await dispatch_intent_sse(
             agent_cards, intent, target_agent=agent_name, lang=lang,
-            semaphore=dispatch_semaphore,
+            semaphore=dispatch_semaphore, select_template=False, request=request,
         )
     except anyio.WouldBlock:
         raise HTTPException(status_code=503, detail="Server is busy")
@@ -1275,10 +1382,13 @@ async def dispatch_to_agent(
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.delete("/execution-records/{execution_id}")
-async def delete_execution_record(execution_id: str):
+async def delete_execution_record(execution_id: str, request: Request):
     try:
         handler = get_storage_handler(InterfaceType.DELETE_EXECUTION_RECORD)
         deleted = handler.handle(execution_id)
+        if not deleted and observation_enabled():
+            require_admin_when_authenticated(request)
+            deleted = await run_in_threadpool(lambda: observation_store().hide(execution_id))
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Execution record {execution_id} not found")
         return ok(data={"deleted": execution_id})
@@ -1298,6 +1408,7 @@ async def list_execution_records():
     try:
         handler = get_storage_handler(InterfaceType.LIST_EXECUTION_RECORDS)
         records = handler.handle()
+        records = await run_in_threadpool(merge_observed_records, records)
         return ok(data=records)
     except HTTPException:
         raise
@@ -1310,6 +1421,9 @@ async def list_execution_records():
 @router.get("/execution-records/{execution_id}")
 async def get_execution_record(execution_id: str):
     try:
+        observed = await run_in_threadpool(observed_detail, execution_id)
+        if observed is not None:
+            return ok(data=observed)
         handler = get_storage_handler(InterfaceType.GET_EXECUTION_RECORD)
         record = handler.handle(execution_id)
         if not record:
@@ -1327,9 +1441,13 @@ async def get_execution_record(execution_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 # ──── Register routers ────
+# The browser session and public credentials use different auth policies.
+# Both URLs dispatch to the same SOP handler.
 app.include_router(router)
 app.include_router(external_router)
+app.include_router(observation_router)
 app.include_router(account_router)
+app.include_router(role_execution_router)
 app.include_router(sandbox_router, prefix="/rest/v1/orchestrate")
 
 

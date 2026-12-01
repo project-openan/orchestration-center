@@ -70,6 +70,19 @@ describe('plugin entry: builder SPG import navigation (production path)', () => 
         container.remove();
         consoleSpy.mockRestore();
         vi.unstubAllGlobals();
+        vi.useRealTimers();
+    });
+
+    it('restores the builder welcome when portal navigation returns from Manage Workflows', async () => {
+        vi.useFakeTimers();
+        window.location.pathname = '/orchestration';
+        await act(async () => root.render(<OrchestrationCenterPlugin />));
+        expect(container.querySelector('table')).not.toBeNull();
+
+        window.location.pathname = '/orchestration-builder';
+        await act(async () => vi.advanceTimersByTime(250));
+        expect(container.querySelector('table')).toBeNull();
+        expect(container.textContent).toContain('orchestration.method_import');
     });
 
     it('renders the builder welcome and navigates to the SPG packages view without a blank page', async () => {

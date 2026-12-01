@@ -101,6 +101,23 @@ it('retains explicit instance binding when entering Graph Builder from Orchestra
     expect(container.querySelector('select[aria-label="orchestration.generationMode"]').value).toBe('role');
 });
 
+it('updates the selected Role task detail to the catalog name once its release loads', async () => {
+    let resolveCatalog;
+    getRoleCatalog.mockReturnValueOnce(new Promise(resolve => { resolveCatalog = resolve; }));
+    const design = { id: 'role-workflow', catalog_version: 'current-v1', steps: [{ name: 'work', subtasks: [
+        { task_id: 'task', agent: 'analyst', binding: 'role', role_version: '2', skill: 'inspect', description: 'Inspect network' },
+    ] }] };
+    const { nodes, edges } = transformWorkflowToReactFlow(design);
+    await act(async () => root.render(<UnifiedWorkflow workflowMetadata={design} nodes={nodes} edges={edges} />));
+    await act(async () => capture.flow.nodes.find(node => node.id === 'work').data.onSubtaskClick(0));
+    expect(container.querySelector('[title="analyst"]').textContent).toBe('analyst');
+
+    await act(async () => resolveCatalog(catalog));
+    expect(container.querySelector('[title="analyst"]').textContent).toBe('Analyst');
+    expect(capture.flow.nodes.find(node => node.id === 'work').data.subtasks[0].agent).toBe('analyst');
+    expect(getRoleCatalog).toHaveBeenCalledWith('current-v1');
+});
+
 it('creates, saves and reopens independent role tasks using the same PSOP contract as generated designs', async () => {
     await newRoleCanvas();
     expect(capture.flow.nodesConnectable).toBe(true);

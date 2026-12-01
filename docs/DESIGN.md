@@ -1,4 +1,4 @@
-﻿<!--
+<!--
 Copyright (c) 2026 Huawei Technologies Co., Ltd.
 All Rights Reserved.
 
@@ -46,20 +46,18 @@ sequenceDiagram
         Note over User, Reg: 2. 工作流创建（三种方式）
         alt 2a. PDF 导入
             User->>FE: 上传 PDF
-            FE->>+BE: POST /rest/v1/orchestrate/parse-pdf
-            BE->>LLM: 解析章节与任务
-            LLM-->>BE: 结构化 PreFlow
-            BE-->>-FE: PreFlow JSON
-            FE->>BE: POST /rest/v1/orchestrate/generate-from-preflow
-            BE->>LLM: 从 PreFlow 生成 PSOP
-            LLM-->>BE: PSOP 工作流
-            BE-->>FE: PSOP JSON
+            FE->>+BE: POST /rest/v1/orchestrate/generate-psop (spg_pdf)
+            BE->>LLM: 解析 Interaction Flow 为 PreFlow
+            LLM-->>BE: PreFlow
+            BE->>LLM: 使用共享规划器生成 PSOP
+            LLM-->>BE: 工作流草稿与能力引用
+            BE-->>-FE: 已校验并保存的 PSOP
         else 2b. 拖拽编排
             User->>FE: 拖拽 Agent、连接节点、配置条件
             FE->>FE: 构建工作流图（React Flow）
         else 2c. 自然语言意图
             User->>FE: 输入意图文本
-            FE->>+BE: POST /rest/v1/orchestrate/generate-from-intent
+            FE->>+BE: POST /rest/v1/orchestrate/generate-psop (intent)
             BE->>Reg: 获取 AgentCard 列表
             Reg-->>BE: AgentCard[]
             BE->>LLM: 从意图生成 PSOP
@@ -167,6 +165,8 @@ Worker Agents (SPN / 其他业务域 Agent)
 3. 流式接收工作台返回的 SDK 事件（从 TaskUpdate metadata 中提取 `__sdk_event__`）
 4. 将事件转发为前端 SSE 流
 
+> **边界说明（评审中）**：以上是当前实现。关于"检索 PSOP、选执行者、发起执行"三项职责应归编排中心还是业务宿主，以及执行记录的归属与宿主能力声明，见 [宿主与编排中心的职责边界](design/host-center-boundary.md)。
+
 ### 3.2 Host Agent（执行宿主）（Workbench Agent）
 
 Host Agent（执行宿主）是工作流执行的宿主，集成 `workflow-engine` SDK，对标 Java 端的 `TransportWorkbenchAgentExecutor` + `WorkbenchOrchestrator`。
@@ -248,9 +248,10 @@ file 使用 WorkflowStorage 与原子 JSON 写入；SQL 保存 PSOP 与执行记
 | GET | `/workflows/{id}` | 获取单个 PSOP |
 | POST | `/workflows` | 创建/更新 PSOP |
 | DELETE | `/workflows/{id}` | 删除 PSOP |
-| POST | `/parse-pdf` | 上传 SolutionPackage PDF 解析 |
+| POST | `/generate-psop` | 工作台统一生成入口。PDF 使用 multipart `source=spg_pdf` 和 `file`；意图和 PreFlow 使用 JSON `source=intent` 或 `source=preflow` 和 `input`。两种请求均支持 `binding`、`name`、`catalog_version`。 |
+| POST | `/parse-pdf` | 兼容旧调用的 PDF 解析接口 |
 | POST | `/generate-from-preflow` | PreFlow + AgentCards → PSOP |
-| POST | `/generate-from-intent` | 自然语言意图 → PSOP |
+| POST | `/generate-from-intent` | 兼容入口。自然语言意图 → PSOP |
 | POST | `/retrieve-by-intent` | 语义检索最佳匹配 PSOP |
 | POST | `/retrieve-topn-by-intent` | TopN 语义检索 |
 | GET | `/agent-cards` | 列出所有注册的 Agent |
@@ -270,11 +271,14 @@ file 使用 WorkflowStorage 与原子 JSON 写入；SQL 保存 PSOP 与执行记
 | GET | `/sandbox/verifications/{verification_id}/events` | 沙箱验证/模板，契约见 API 第 8 节 |
 | GET / PUT | `/sandbox/templates/{workflow_id}` | 沙箱验证/模板，契约见 API 第 8 节 |
 
+工作台意图生成在 PSOP 保存成功后返回结果。存储不可用时返回 HTTP 503。
+PDF 上传的 multipart `binding` 缺省或为空时使用 `instance`。
+
 ### 5.2 外部 API (`/api/v1`)
 
 | 方法 | 路径 | 功能 |
 |------|------|------|
-| POST | `/orchestrate/sop` | SOP 编排（JSON 文本或文件上传） |
+| POST | `/orchestrate/sop` | SOP 编排（JSON 文本或文件上传），返回一份 PSOP |
 | POST | `/orchestrate/intent` | 意图编排 |
 | POST | `/orchestrate/search` | 按意图搜索工作流 |
 | POST | `/orchestrate/execute` | 自动编排 + 执行 SSE |

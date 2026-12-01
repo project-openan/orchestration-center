@@ -85,7 +85,17 @@ def _atomic(path, text):
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(name, path)
+        # Windows transiently denies os.replace onto a file an external handle
+        # (antivirus/indexer) still holds open; POSIX never does. Retry the
+        # denial briefly instead of failing the whole storage transaction.
+        for attempt in range(5):
+            try:
+                os.replace(name, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
         if os.name != "nt":
             directory = os.open(path.parent, os.O_RDONLY)
             try:

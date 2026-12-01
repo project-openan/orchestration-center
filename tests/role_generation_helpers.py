@@ -26,17 +26,10 @@ def workflow_payload():
     )], next=[])])
 
 
-def action_matches():
-    return [dict(action_id=f"a{index}", role_id=role, role_version="1", skill_id="explore")
-            for index, role in enumerate(("role-a", "role-b"), 1)]
-
-
-def structure_from_prompt(prompt):
-    import json
-
-    text = prompt.split("Selected tasks:\n", 1)[1]
-    tasks, _ = json.JSONDecoder().raw_decode(text)
-    return dict(name="Arranged", steps=[dict(name="parallel", subtasks=tasks, next=[])])
+def planning_draft(*tokens):
+    return dict(name="Role design", steps=[dict(name="analyze", subtasks=[
+        dict(agent="catalog", skill=token, description="Analyze intent") for token in tokens
+    ], next=[])])
 
 
 class JsonModel:

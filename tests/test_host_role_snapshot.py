@@ -529,21 +529,26 @@ async def test_real_center_host_worker_chain_cross_site_and_replacement(monkeypa
             from orchestrate.core.persistence import WorkflowStorage
             store = WorkflowStorage(str(tmp_path / "generated-store"))
             if generation != "existing":
-                from orchestrate.core.intent_psop_generator import IntentPsopGenerator
                 from orchestrate.core.psop_generator import PsopGenerator
                 from orchestrate.core.model.preflow import PreFlow
                 from orchestrate.core.role_generation import load_generation_context, validate_current_catalog
-                from tests.role_generation_helpers import JsonModel, structure_from_prompt
+                from tests.role_generation_helpers import JsonModel
 
+                generator = PsopGenerator.__new__(PsopGenerator)
+                draft = base_template.model_dump(mode="json", exclude_none=True)
+                draft.pop("catalog_version", None)
+                for step in draft["steps"]:
+                    for task in step["subtasks"]:
+                        for field in ("binding", "role_version", "binding_group", "task_id"):
+                            task.pop(field, None)
+                        task.update(agent="catalog", skill="s1")
+                generator._llm = JsonModel(draft)
                 if generation == "intent":
-                    generator = IntentPsopGenerator.__new__(IntentPsopGenerator)
-                    generator._llm = JsonModel(base_template.model_dump(mode="json"))
-                    base_template = generator.generate_psop_from_intent(INTENT, [], binding="role")
+                    base_template = generator.generate_from_intent(INTENT, [], binding="role")
                 else:
-                    generator = PsopGenerator.__new__(PsopGenerator)
-                    generator._llm = JsonModel(["Explore"], [dict(action_id="a1", role_id="test-optimizer",
-                        role_version="1", skill_id="explore")], structure_from_prompt)
-                    base_template = generator.generate_psop_workflow(PreFlow(name="Generated", steps_md="Explore"), [], binding="role")
+                    base_template = generator.generate_from_sop_text(
+                        PreFlow(name="Generated", steps_md="Explore"), [], binding="role",
+                    )
                 validate_current_catalog(load_generation_context())
             CatalogGate(SimpleNamespace(handle=store.save_psop)).handle(base_template)
             base_template = store.load_psop(base_template.id)

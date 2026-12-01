@@ -15,14 +15,17 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+from collections import OrderedDict
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from a2a.types import TaskState
 from workflow_engine import MessageContent, StubWorkflowEngineClient
 
+from host_agent.center_dispatch import KEY_ENV, write_center_dispatch_proof
 from host_agent.config import HostAgentConfig
 from host_agent.execution import HostExecutionTracker
 from host_agent.runtime import HostAgentExecutor
@@ -54,6 +57,8 @@ def _workflow():
 
 def _executor():
     executor = HostAgentExecutor.__new__(HostAgentExecutor)
+    executor._execution_reporter = None
+    executor._seen_center_dispatches = OrderedDict()
     executor._execution_tracker = HostExecutionTracker()
     executor._config = HostAgentConfig(
         orchestration_url="https://orch.test",
@@ -65,6 +70,57 @@ def _executor():
         find=AsyncMock(),
     )
     return executor
+
+
+def test_center_dispatch_claim_survives_a_restart(tmp_path, monkeypatch):
+    from host_agent.center_dispatch import CLAIMS_VARIABLE
+
+    monkeypatch.setenv(CLAIMS_VARIABLE, str(tmp_path / "claims.json"))
+    execution_id = str(uuid4())
+
+    first = _executor()
+    first._claim_center_dispatch(execution_id)
+
+    restarted = _executor()
+    with pytest.raises(ValueError, match="already received"):
+        restarted._claim_center_dispatch(execution_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proof", ["none", "tampered", "valid", "unsigned_snapshot"])
+async def test_only_authenticated_center_dispatch_uses_center_history(monkeypatch, proof):
+    executor = _executor()
+    executor._execution_reporter = object()
+    executor._workflow_repository.find.return_value = _workflow()
+    executor._load_agent_cards = AsyncMock(return_value=[])
+    executor._engine_client_factory = SimpleNamespace(create=lambda _: StubWorkflowEngineClient())
+    executor._control_point_factory = lambda _: None
+    context = _context_snapshot() if proof == "unsigned_snapshot" else _context()
+    context.metadata["__orch_legacy_proxy__"] = True
+    monkeypatch.setenv(KEY_ENV, "synthetic-center-test-key-32-bytes")
+    if proof in {"tampered", "valid"}:
+        write_center_dispatch_proof(context.metadata, execution_id=str(uuid4()), intent=context.get_user_input())
+    if proof == "tampered":
+        context.get_user_input = lambda: "modified intent"
+    invocations = []
+
+    async def execute_psop(**kwargs):
+        invocations.append(kwargs)
+        yield {"type": "complete", "data": {"status": "success"}}
+
+    monkeypatch.setattr("host_agent.runtime.execute_psop", execute_psop)
+    queue = _EventQueue()
+    await executor.execute(context, queue)
+
+    if proof == "unsigned_snapshot":
+        assert not invocations
+        assert queue.events[-1].status.state is TaskState.TASK_STATE_FAILED
+        return
+    assert len(invocations) == 1
+    assert invocations[0].get("reporter") is (None if proof == "valid" else executor._execution_reporter)
+    if proof == "valid":
+        await executor.execute(context, _EventQueue())
+        assert len(invocations) == 1
 
 
 def _context(psop_id=None):
@@ -257,7 +313,10 @@ async def test_execute_prefers_psop_snapshot_from_orchestration(monkeypatch):
             return MessageContent.text("stub task content")
 
     executor._control_point_factory = _ControlPoint
-    await executor.execute(_context_snapshot(), queue)
+    context = _context_snapshot()
+    monkeypatch.setenv(KEY_ENV, "synthetic-center-test-key-32-bytes")
+    write_center_dispatch_proof(context.metadata, execution_id=str(uuid4()), intent=context.get_user_input())
+    await executor.execute(context, queue)
 
     wrapped = [
         json.loads(event.metadata["__sdk_event__"])
@@ -285,3 +344,266 @@ def test_close_event_does_not_mark_task_terminal():
     update = executor._event_to_task_update({"type": "close", "data": {}}, context, "en")
 
     assert update.status.state is TaskState.TASK_STATE_WORKING
+
+
+# ===========================================================================
+# Lifecycle, cancellation, dispatch-claim window, and workflow-host/revision
+# guards that the execution happy paths do not reach.
+# ===========================================================================
+
+import asyncio  # noqa: E402
+import time  # noqa: E402
+
+from host_agent.dispatch_proof import (  # noqa: E402
+    CLOCK_SKEW_SECONDS,
+    MAX_AGE_SECONDS,
+    PSOP_REVISION_KEY,
+)
+
+
+class _RecordingReporter:
+    instances = []
+
+    def __init__(self, endpoint, token, source, spool):
+        self.endpoint = endpoint
+        self.token = token
+        self.source = source
+        self.spool = spool
+        self.closed = False
+        _RecordingReporter.instances.append(self)
+
+    def close(self):
+        self.closed = True
+
+
+class _Lifecycle:
+    def __init__(self):
+        self.started = False
+        self.aclose_calls = 0
+        self.stop_requested = False
+
+    async def start(self):
+        self.started = True
+
+    async def aclose(self):
+        self.aclose_calls += 1
+
+    def request_stop(self):
+        self.stop_requested = True
+
+
+def test_start_installs_execution_reporter_from_environment(monkeypatch, tmp_path):
+    executor = _executor()
+    monkeypatch.setenv("OPENAN_CENTER_EVENTS_URL", "https://center.test/events")
+    monkeypatch.setenv("OPENAN_EXECUTION_TOKEN", "t" * 40)
+    monkeypatch.setenv("OPENAN_EXECUTION_SOURCE", "urn:openan:host:test")
+    monkeypatch.setenv("OPENAN_EXECUTION_SPOOL", str(tmp_path / "spool"))
+    monkeypatch.setattr("workflow_engine.observation.ExecutionReporter", _RecordingReporter)
+
+    assert executor._execution_reporter is None
+    asyncio.run(executor.start())
+
+    reporter = _RecordingReporter.instances[-1]
+    assert executor._execution_reporter is reporter
+    assert reporter.endpoint == "https://center.test/events"
+
+
+def test_start_survives_reporter_construction_failure(monkeypatch, tmp_path):
+    executor = _executor()
+    lifecycle = _Lifecycle()
+    executor._extension_lifecycle = lifecycle
+    monkeypatch.setenv("OPENAN_CENTER_EVENTS_URL", "https://center.test/events")
+    monkeypatch.setenv("OPENAN_EXECUTION_TOKEN", "t" * 40)
+    monkeypatch.setenv("OPENAN_EXECUTION_SOURCE", "urn:openan:host:test")
+    monkeypatch.setenv("OPENAN_EXECUTION_SPOOL", str(tmp_path / "spool"))
+
+    def broken_reporter(*args, **kwargs):
+        raise ValueError("spool directory unavailable")
+
+    monkeypatch.setattr("workflow_engine.observation.ExecutionReporter", broken_reporter)
+
+    asyncio.run(executor.start())
+
+    # Reporting is bypassable: a broken reporter must degrade, not kill startup.
+    assert executor._execution_reporter is None
+    assert lifecycle.started is True
+
+
+def test_start_survives_a_missing_observation_module(monkeypatch, tmp_path):
+    import workflow_engine.observation as observation_module
+
+    executor = _executor()
+    monkeypatch.setenv("OPENAN_CENTER_EVENTS_URL", "https://center.test/events")
+    monkeypatch.setenv("OPENAN_EXECUTION_TOKEN", "t" * 40)
+    monkeypatch.setenv("OPENAN_EXECUTION_SOURCE", "urn:openan:host:test")
+    monkeypatch.setenv("OPENAN_EXECUTION_SPOOL", str(tmp_path / "spool"))
+    monkeypatch.delattr(observation_module, "ExecutionReporter")
+
+    asyncio.run(executor.start())
+
+    assert executor._execution_reporter is None
+
+
+def test_start_starts_extension_lifecycle():
+    executor = _executor()
+    lifecycle = _Lifecycle()
+    executor._extension_lifecycle = lifecycle
+
+    asyncio.run(executor.start())
+
+    assert lifecycle.started is True
+
+
+def test_aclose_closes_extension_lifecycle_and_reporter():
+    executor = _executor()
+    lifecycle = _Lifecycle()
+    executor._extension_lifecycle = lifecycle
+    executor._execution_reporter = _RecordingReporter(
+        "https://center.test/events", "t" * 40, "urn:openan:host:test", "spool")
+
+    asyncio.run(executor.aclose())
+
+    assert lifecycle.aclose_calls == 1
+    assert executor._execution_reporter.closed is True
+
+
+def test_shutdown_requests_extension_stop():
+    executor = _executor()
+    lifecycle = _Lifecycle()
+    executor._extension_lifecycle = lifecycle
+
+    executor.shutdown()
+
+    assert lifecycle.stop_requested is True
+
+
+@pytest.mark.asyncio
+async def test_cancelled_execution_enqueues_no_error_event(monkeypatch):
+    executor = _executor()
+    queue = _EventQueue()
+
+    async def cancelled(intent):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(executor, "_process_intent", cancelled)
+    await executor.execute(_context(), queue)
+
+    # A cancelled task must not be reported as a workflow failure.
+    assert len(queue.events) == 1
+    assert queue.events[0].status.state == TaskState.TASK_STATE_WORKING
+
+
+@pytest.mark.asyncio
+async def test_invalid_explicit_psop_id_fails_the_task():
+    executor = _executor()
+    queue = _EventQueue()
+    context = _context()
+    context.metadata = {"__orch_psop_id__": "   "}
+
+    await executor.execute(context, queue)
+
+    failed = queue.events[-1]
+    assert failed.status.state is TaskState.TASK_STATE_FAILED
+    assert "Explicit PSOP ID must be a non-empty string" in str(failed.status.message)
+
+
+@pytest.mark.asyncio
+async def test_agent_card_refresh_failure_is_forwarded_for_plain_dispatch(monkeypatch):
+    executor = _executor()
+    queue = _EventQueue()
+    monkeypatch.setattr(executor, "_load_agent_cards",
+                        AsyncMock(side_effect=RuntimeError("registry down")))
+
+    await executor.execute(_context_snapshot(), queue)
+
+    failed = queue.events[-1]
+    assert failed.status.state is TaskState.TASK_STATE_FAILED
+    assert "registry down" in str(failed.status.message)
+
+
+def test_orchestration_metadata_ignores_unparsable_message_metadata():
+    executor = _executor()
+    context = SimpleNamespace(
+        metadata={"__orch_psop_id__": "wf-1"},
+        message=SimpleNamespace(metadata=object()),
+    )
+
+    assert executor._orchestration_metadata(context) == {"__orch_psop_id__": "wf-1"}
+
+
+def test_claim_store_outage_falls_back_to_in_process_window(monkeypatch):
+    executor = _executor()
+
+    def broken_claim(execution_id):
+        raise OSError("claim store unavailable")
+
+    monkeypatch.setattr("host_agent.runtime.claim_execution", broken_claim)
+    executor._claim_center_dispatch("dispatch-1")
+
+    with pytest.raises(ValueError, match="already received"):
+        executor._claim_center_dispatch("dispatch-1")
+
+
+def test_expired_center_dispatches_are_pruned(monkeypatch):
+    executor = _executor()
+    monkeypatch.setattr("host_agent.runtime.claim_execution", lambda execution_id: None)
+    stale_time = time.monotonic() - MAX_AGE_SECONDS - CLOCK_SKEW_SECONDS - 5
+    executor._seen_center_dispatches = OrderedDict([("stale-dispatch", stale_time)])
+
+    executor._claim_center_dispatch("fresh-dispatch")
+
+    assert "stale-dispatch" not in executor._seen_center_dispatches
+    assert "fresh-dispatch" in executor._seen_center_dispatches
+
+
+def _host_workflow(host):
+    return {
+        "id": "wf-host-test",
+        "name": "host test",
+        "workflow_host": host,
+        "steps": [
+            {
+                "name": "step_1",
+                "subtasks": [{"agent": "stub-agent", "description": "Run stub task"}],
+                "next": [{"step": "endNode"}],
+            }
+        ],
+    }
+
+
+def test_validate_workflow_host_rejects_a_foreign_host():
+    executor = _executor()
+    executor._host_name = "expected-host"
+
+    with pytest.raises(ValueError, match="declared for host"):
+        executor._validate_workflow_host(_host_workflow("foreign-host"))
+
+
+def test_validate_workflow_host_accepts_the_declared_host():
+    executor = _executor()
+    executor._host_name = "expected-host"
+
+    executor._validate_workflow_host(_host_workflow("expected-host"))
+
+
+@pytest.mark.asyncio
+async def test_explicit_revision_requires_a_psop_id_and_digest():
+    executor = _executor()
+    context = _context()
+    context.metadata = {PSOP_REVISION_KEY: "nothex"}
+
+    with pytest.raises(ValueError, match="Explicit PSOP revision requires"):
+        await executor._resolve_workflow(context, "run workflow")
+
+
+@pytest.mark.asyncio
+async def test_loaded_revision_mismatch_is_rejected():
+    executor = _executor()
+    executor._workflow_repository.get = AsyncMock(return_value={"id": "wf-explicit"})
+    context = _context("wf-explicit")
+    context.metadata[PSOP_REVISION_KEY] = "a" * 64
+
+    with pytest.raises(ValueError, match="revision does not match"):
+        await executor._resolve_workflow(context, "run workflow")
+    executor._workflow_repository.get.assert_awaited_once_with(
+        "wf-explicit", revision="a" * 64)
