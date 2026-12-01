@@ -172,9 +172,10 @@ async def generate_sop(request, *, file=None, name=None, binding=None, catalog_v
                 raise HTTPException(status_code=422, detail="Invalid generation options") from error
             body = SOPOrchestrateRequest.model_validate(raw_body)
         else:
+            if binding is None or (isinstance(binding, str) and not binding.strip()):
+                binding = "instance"
             try:
-                options = GenerationOptions(
-                    binding=binding if binding is not None else "instance", catalog_version=catalog_version)
+                options = GenerationOptions(binding=binding, catalog_version=catalog_version)
             except ValidationError as error:
                 raise HTTPException(status_code=422, detail="Invalid generation options") from error
 
@@ -240,7 +241,7 @@ async def generate_sop(request, *, file=None, name=None, binding=None, catalog_v
         if package:
             try:
                 await anyio.to_thread.run_sync(package.link_workflow, filename, psop.id, options.binding)
-            except StorageError as error:
+            except Exception as error:
                 logger.warning("Failed to link generated workflow to solution package: {}", error)
         return created(data=psop.model_dump(), message="PSOP generated and saved")
     except anyio.WouldBlock:

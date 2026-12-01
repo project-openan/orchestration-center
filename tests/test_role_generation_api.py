@@ -13,6 +13,7 @@ from orchestrate.core.catalog_gate import CatalogGate
 from orchestrate.core.persistence import WorkflowStorage
 from orchestrate.core.model.psop import PSOP
 from orchestrate.core.shared_handlers import SharedHandlers
+from orchestrate.persistence.errors import StorageUnavailableError
 from orchestrate.server import external_api, frontend_support_server as server
 from tests.role_generation_helpers import JsonModel, catalog_payload, planning_draft
 
@@ -45,6 +46,17 @@ INTENTS = [
 ]
 
 
+def stub_spg_upload(monkeypatch, model):
+    parse = Mock(return_value="Analyze")
+    monkeypatch.setattr(external_api, "parse_spg_chapter", parse)
+    monkeypatch.setattr("orchestrate.solution_package.parse_flow.get_llm_instance", lambda: model)
+    monkeypatch.setattr(external_api.SolutionPackageParser, "extract_all_chapters",
+                        lambda *_: {"5. Interaction Flow": "Analyze"})
+    package = Mock()
+    monkeypatch.setattr(external_api, "SolutionPackageManager", Mock(return_value=package))
+    return parse, package
+
+
 @pytest.mark.parametrize("url,body,status", INTENTS)
 def test_role_intent_api_uses_no_registry_and_roundtrips_file_storage(environment, url, body, status):
     client, _, _, registry, handler, storage = environment
@@ -68,13 +80,7 @@ def test_unified_entrypoint_plans_and_saves_each_combination(environment, monkey
         registry.return_value = [AgentCard(name="Analyzer", skills=[AgentSkill(name="Analyze")])]
 
     if source == "spg_pdf":
-        parse = Mock(return_value="Analyze")
-        monkeypatch.setattr(external_api, "parse_spg_chapter", parse)
-        monkeypatch.setattr("orchestrate.solution_package.parse_flow.get_llm_instance", lambda: model)
-        monkeypatch.setattr(external_api.SolutionPackageParser, "extract_all_chapters",
-                            lambda *_: {"5. Interaction Flow": "Analyze"})
-        package = Mock()
-        monkeypatch.setattr(external_api, "SolutionPackageManager", Mock(return_value=package))
+        parse, package = stub_spg_upload(monkeypatch, model)
         response = client.post(url, data={"source": source, "binding": binding},
                                files={"file": ("flow.pdf", b"%PDF-1.4", "application/pdf")})
         assert response.status_code == 200, response.text
@@ -90,6 +96,52 @@ def test_unified_entrypoint_plans_and_saves_each_combination(environment, monkey
     assert (task.agent, task.skill) == (("role-a", "explore") if binding == "role" else ("Analyzer", "Analyze"))
     assert len(model.prompts) == 1
     assert registry.await_count == (binding == "instance")
+    handler.handle.assert_called_once()
+
+
+@pytest.mark.parametrize("binding", ["", " \t "])
+def test_spg_upload_defaults_blank_binding_to_instance(environment, monkeypatch, binding):
+    client, _, model, registry, handler, _ = environment
+    registry.side_effect = None
+    registry.return_value = [AgentCard(name="Analyzer", skills=[AgentSkill(name="Analyze")])]
+    _, package = stub_spg_upload(monkeypatch, model)
+
+    response = client.post("/rest/v1/orchestrate/generate-psop", data={"source": "spg_pdf", "binding": binding},
+                           files={"file": ("flow.pdf", b"%PDF-1.4", "application/pdf")})
+
+    assert response.status_code == 200, response.text
+    workflow = response.json()["data"]
+    assert workflow["steps"][0]["subtasks"][0]["binding"] == "instance"
+    package.link_workflow.assert_called_once_with("flow.pdf", workflow["id"], "instance")
+    registry.assert_awaited_once()
+    handler.handle.assert_called_once()
+
+
+def test_spg_upload_returns_saved_workflow_when_link_fails(environment, monkeypatch):
+    client, _, model, _, handler, storage = environment
+    _, package = stub_spg_upload(monkeypatch, model)
+    package.link_workflow.side_effect = RuntimeError("link failed")
+
+    response = client.post("/rest/v1/orchestrate/generate-psop", data={"source": "spg_pdf", "binding": "role"},
+                           files={"file": ("flow.pdf", b"%PDF-1.4", "application/pdf")})
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert storage.load_psop(data["id"]) == PSOP.model_validate(data)
+    package.link_workflow.assert_called_once_with("flow.pdf", data["id"], "role")
+    handler.handle.assert_called_once()
+
+
+def test_workbench_instance_intent_reports_storage_outage(environment):
+    client, _, _, registry, handler, _ = environment
+    registry.side_effect = None
+    registry.return_value = [AgentCard(name="Analyzer", skills=[AgentSkill(name="Analyze")])]
+    handler.handle.side_effect = StorageUnavailableError("save failed")
+
+    response = client.post("/rest/v1/orchestrate/generate-psop", json={"source": "intent", "input": "Analyze"})
+
+    assert response.status_code == 503, response.text
+    assert response.json()["data"] is None
     handler.handle.assert_called_once()
 
 

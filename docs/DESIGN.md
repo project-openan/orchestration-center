@@ -271,6 +271,9 @@ file 使用 WorkflowStorage 与原子 JSON 写入；SQL 保存 PSOP 与执行记
 | GET | `/sandbox/verifications/{verification_id}/events` | 沙箱验证/模板，契约见 API 第 8 节 |
 | GET / PUT | `/sandbox/templates/{workflow_id}` | 沙箱验证/模板，契约见 API 第 8 节 |
 
+工作台意图生成在 PSOP 保存成功后返回结果。存储不可用时返回 HTTP 503。
+PDF 上传的 multipart `binding` 缺省或为空时使用 `instance`。
+
 ### 5.2 外部 API (`/api/v1`)
 
 | 方法 | 路径 | 功能 |
