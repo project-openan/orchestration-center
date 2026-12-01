@@ -21,13 +21,17 @@ import pytest
 from a2a.types import AgentCard, AgentSkill
 
 from orchestrate.core.model.preflow import PreFlow
+from orchestrate.core.model.psop import PSOP
 from orchestrate.core.psop_generator import PsopGenerator, WorkflowGeneratorError
 from orchestrate.core.role_generation import RoleGenerationContext, RoleGenerationError
 from tests.role_generation_helpers import JsonModel, catalog_payload, planning_draft
 
 
-def _card(name):
-    return AgentCard(name=name, skills=[AgentSkill(id="lookup", name="Lookup")])
+def _card(name, skills=None):
+    # Compatible signature for both historical builders: without explicit skills
+    # the card carries one Lookup skill; tests that shape the planning catalog
+    # pass the skills they need.
+    return AgentCard(name=name, skills=skills or [AgentSkill(id="lookup", name="Lookup")])
 
 
 @pytest.mark.parametrize("source", ["intent", "sop"])
@@ -105,218 +109,186 @@ def test_role_sop_reports_the_step_validation_error(step_fields, detail, monkeyp
     assert detail in error.value.message
 
 
-class TestSkillFallbackRouting:
-    def test_generic_support_does_not_silently_replace_missing_business_skill(self, generator, mock_llm):
-        mock_llm.ask_llm.side_effect = [
-            ('', '```json\n["IP diagnosis"]\n```'),
-            ('', '```json\n{"IP diagnosis":"none"}\n```'),
-        ]
-        cards = [_card('Support', [_skill('General Orchestration Support')])]
-        preflow = SimpleNamespace(steps_md='IP diagnosis', name='WF', id='pf-1')
-        with pytest.raises(WorkflowGeneratorError, match='No matching agent'):
-            generator.generate_psop_workflow(preflow, cards)
-
-    def test_structure_builder_cannot_introduce_an_unknown_skill(self, generator, mock_llm):
-        data = json.loads(_psop_structure_json())
-        data['steps'][0]['subtasks'][0]['skill'] = 'Invented skill'
-        mock_llm.ask_llm.side_effect = [
-            ('', '```json\n["Action A"]\n```'),
-            ('', '```json\n{"Action A":"Skill X"}\n```'),
-            ('', '```json\n'+json.dumps(data)+'\n```'),
-        ]
-        with pytest.raises(WorkflowGeneratorError, match='unknown skill'):
-            generator.generate_psop_workflow(SimpleNamespace(steps_md='Action A', name='WF', id='pf-1'),
-                                             [_card('Owner', [_skill('Skill X')])])
-
-    def test_none_action_falls_back_to_generic_skill(self, generator, mock_llm):
-        generator = PsopGenerator(fallback_skill="General Orchestration Support")
-        mock_llm.ask_llm.side_effect = [
-            ("req_id", '```json\n["Action A", "Helper chore"]\n```'),
-            ("req_id", '```json\n{"Action A": "Skill X", "Helper chore": "none"}\n```'),
-            ("req_id", f'```json\n{_psop_structure_json()}\n```'),
-        ]
-        cards = [_card("Owner Agent", [_skill("Skill X"),
-                                       _skill("General Orchestration Support")])]
-        preflow = SimpleNamespace(steps_md="# Step 1\nAction A", name="WF", id="pf-1")
-        psop = generator.generate_psop_workflow(preflow, cards)
-        assert isinstance(psop, PSOP)
-        # the structure-building LLM invented an agent; it must be normalized
-        assert psop.steps[0].subtasks[0].agent == "Owner Agent"
-        # the 'none' action was routed through the fallback skill in the prompt
-        structure_prompt = mock_llm.ask_llm.call_args_list[2].args[0]
-        assert "General Orchestration Support" in structure_prompt
-        assert "Helper chore" in structure_prompt
-
-    def test_none_action_without_fallback_raises(self, generator, mock_llm):
-        mock_llm.ask_llm.side_effect = [
-            ("req_id", '```json\n["Action A", "Helper chore"]\n```'),
-            ("req_id", '```json\n{"Action A": "Skill X", "Helper chore": "none"}\n```'),
-        ]
-        cards = [_card("Owner Agent", [_skill("Skill X")])]
-        preflow = SimpleNamespace(steps_md="# Step 1\nAction A", name="WF", id="pf-1")
-        with pytest.raises(WorkflowGeneratorError, match="No matching agent found"):
-            generator.generate_psop_workflow(preflow, cards)
-
-
 # ===========================================================================
-# Structure-builder and visual-SPG contracts: LLM output is validated before
-# it ever becomes a workflow, and every failure keeps its original cause.
+# Unified planning contracts (migrated from the retired extract/map/build
+# pipeline and the visual-SPG branch that #227 folded into the shared
+# generate_from_sop_text / generate_from_intent path): LLM output is validated
+# before it ever becomes a workflow, and every failure keeps its original cause.
 # ===========================================================================
 
 
-class TestBuildPsopStructure:
-    def test_empty_tasks_rejected(self, generator):
-        preflow = SimpleNamespace(steps_md="steps")
-        with pytest.raises(WorkflowGeneratorError, match="Tasks list cannot be empty"):
-            generator.build_psop_structure(preflow, [])
+def test_blank_sop_steps_are_rejected_before_any_model_call(monkeypatch):
+    # Migrated from TestGeneratePsopWorkflowGuards.test_empty_steps_md_rejected.
+    model = JsonModel()
+    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
 
-    def test_generated_psop_without_steps_rejected(self, generator, mock_llm):
-        mock_llm.ask_llm.return_value = ("", '```json\n{"name": "no steps", "steps": []}\n```')
-        preflow = SimpleNamespace(steps_md="steps")
+    with pytest.raises(WorkflowGeneratorError, match="PreFlow steps_md cannot be empty"):
+        PsopGenerator().generate_from_sop_text(PreFlow(name="SOP", steps_md="   "), [_card("Worker A")])
 
-        with pytest.raises(WorkflowGeneratorError, match="Generated PSOP has no steps"):
-            generator.build_psop_structure(preflow, [{"task": "t", "skill": "s", "agent": "a"}])
-
-    def test_llm_failure_keeps_its_cause(self, generator, mock_llm):
-        mock_llm.ask_llm.side_effect = RuntimeError("llm down")
-        preflow = SimpleNamespace(steps_md="steps")
-
-        with pytest.raises(WorkflowGeneratorError, match="PSOP workflow generation failed") as exc_info:
-            generator.build_psop_structure(preflow, [{"task": "t", "skill": "s", "agent": "a"}])
-
-        assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert model.prompts == []
 
 
-class TestGeneratePsopWorkflowGuards:
-    def test_empty_steps_md_rejected(self, generator):
-        with pytest.raises(WorkflowGeneratorError, match="Preflow steps_md cannot be empty"):
-            generator.generate_psop_workflow(SimpleNamespace(steps_md="   "), [])
+def test_planning_without_any_available_agent_skill_is_rejected(monkeypatch):
+    # Migrated from TestGeneratePsopWorkflowGuards.test_missing_agent_cards_rejected,
+    # TestBuildPsopStructure.test_empty_tasks_rejected and
+    # TestVisualSpgGeneration.test_plan_without_any_usable_skill_is_rejected,
+    # which all guarded the same no-capability rejection on separate entry paths.
+    model = JsonModel()
+    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
 
-    def test_missing_agent_cards_rejected(self, generator):
-        with pytest.raises(WorkflowGeneratorError, match="agent_cards cannot be empty"):
-            generator.generate_psop_workflow(SimpleNamespace(steps_md="steps"), [])
+    with pytest.raises(WorkflowGeneratorError, match="No available Agent or role skills"):
+        PsopGenerator().generate_from_sop_text(PreFlow(name="SPG flow", steps_md="SPG process"), [])
 
-    def test_no_extracted_tasks_rejected(self, generator, mock_llm):
-        mock_llm.ask_llm.return_value = ("", '```json\n[]\n```')
-        preflow = SimpleNamespace(steps_md="# Step 1\nAction A", name="WF", id="pf-1")
-
-        with pytest.raises(WorkflowGeneratorError, match="No tasks extracted from preflow"):
-            generator.generate_psop_workflow(preflow, [_card("Owner", [_skill("Skill X")])])
-
-    def test_skill_unknown_to_every_agent_rejected(self, generator, mock_llm):
-        mock_llm.ask_llm.side_effect = [
-            ("", '```json\n["Action A"]\n```'),
-            ("", '```json\n{"Action A": "Missing Skill"}\n```'),
-        ]
-        preflow = SimpleNamespace(steps_md="# Step 1\nAction A", name="WF", id="pf-1")
-
-        with pytest.raises(WorkflowGeneratorError, match="Skills not found in any agent: Missing Skill"):
-            generator.generate_psop_workflow(preflow, [_card("Owner", [_skill("Skill X")])])
+    assert model.prompts == []
 
 
-def _clean_spg_psop_json(agent="agent-a", skill="skill-a", description="Run the diagnosis"):
-    return json.dumps({
-        "name": "SPG flow",
-        "steps": [{
-            "name": "step1",
-            "subtasks": [{
-                "description": description,
-                "agent": agent,
-                "skill": skill,
-            }],
-            "next": [],
-        }],
-    })
+def test_draft_with_no_steps_is_rejected(monkeypatch):
+    # Migrated from TestBuildPsopStructure.test_generated_psop_without_steps_rejected.
+    draft = {"name": "no steps", "steps": []}
+    model = JsonModel(draft, draft)
+    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
+
+    with pytest.raises(WorkflowGeneratorError, match="Invalid workflow graph: workflow has no steps"):
+        PsopGenerator().generate_from_sop_text(PreFlow(name="SOP", steps_md="steps"), [_card("Worker A")])
 
 
-class TestVisualSpgGeneration:
-    def _generator(self, mock_llm):
-        return PsopGenerator()
+def test_step_without_any_task_is_rejected(monkeypatch):
+    # Migrated from TestGeneratePsopWorkflowGuards.test_no_extracted_tasks_rejected:
+    # a planned step nobody can execute is rejected instead of silently kept.
+    draft = {"name": "WF", "steps": [{"name": "step1", "subtasks": [], "next": []}]}
+    model = JsonModel(draft, draft)
+    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
 
-    def test_catalog_skill_plans_an_instance_workflow(self, generator, mock_llm):
-        mock_llm.ask_llm.side_effect = [
-            ("", f'```json\n{_clean_spg_psop_json()}\n```'),
-        ]
-        preflow = SimpleNamespace(steps_md="SPG process", name="SPG flow", id="pf-9")
+    with pytest.raises(WorkflowGeneratorError, match="Generated steps must contain at least one task"):
+        PsopGenerator().generate_from_sop_text(PreFlow(name="SOP", steps_md="Action A"), [_card("Worker A")])
 
-        workflow = generator.generate_psop_workflow(
-            preflow, [_card("agent-a", [_skill("skill-a")])], visual_spg=True)
 
-        assert isinstance(workflow, PSOP)
-        assert workflow.steps[0].subtasks[0].binding == "instance"
-        assert workflow.steps[0].subtasks[0].agent == "agent-a"
-        assert workflow.name == "SPG flow"
-        assert workflow.source == "solution_package"
-        assert workflow.user_intent is None
+def test_draft_echoing_raw_agent_and_skill_names_is_rejected(monkeypatch):
+    # Migrated from TestSkillFallbackRouting.test_structure_builder_cannot_introduce_an_unknown_skill:
+    # the model output must reference catalog tokens; echoing the real agent and
+    # skill names instead of the offered tokens is rejected just the same.
+    draft = {"name": "WF", "steps": [{"name": "step1", "subtasks": [
+        {"agent": "Owner", "skill": "Skill X", "description": "Action A"},
+    ], "next": []}]}
+    model = JsonModel(draft, draft)
+    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
 
-    def test_unmatched_steps_and_their_dependents_are_omitted(self, generator, mock_llm):
-        plan = json.dumps({
-            "name": "SPG flow",
-            "steps": [
-                {"name": "step1", "subtasks": [{
-                    "description": "Run the diagnosis",
-                    "agent": "agent-a", "skill": "skill-a",
-                }], "next": [{"step": "step2", "condition": ""}]},
-                {"name": "step2", "subtasks": [{
-                    "description": "Await manual approval",
-                    "agent": "unmatched", "skill": "unmatched",
-                }], "next": [{"step": "step3", "condition": ""}]},
-                {"name": "step3", "subtasks": [{
-                    "description": "Notify the customer",
-                    "agent": "agent-a", "skill": "skill-a",
-                }], "next": []},
-            ],
-        })
-        mock_llm.ask_llm.side_effect = [("", f'```json\n{plan}\n```')]
-        preflow = SimpleNamespace(steps_md="SPG process", name="SPG flow", id="pf-9")
+    with pytest.raises(WorkflowGeneratorError, match="Invalid catalog skill reference in: step1"):
+        PsopGenerator().generate_from_sop_text(
+            PreFlow(name="SOP", steps_md="Action A"),
+            [_card("Owner", [AgentSkill(id="skill-x", name="Skill X")])],
+        )
 
-        workflow = generator.generate_psop_workflow(
-            preflow, [_card("agent-a", [_skill("skill-a")])], visual_spg=True)
 
-        # step2 has no catalog capability; step3 depends on it, so both go.
-        assert [step.name for step in workflow.steps] == ["step1"]
+def test_generic_support_skill_is_planned_like_any_declared_skill(monkeypatch):
+    # Migrated from TestSkillFallbackRouting.test_generic_support_does_not_silently_replace_missing_business_skill
+    # and test_none_action_falls_back_to_generic_skill: the retired fallback
+    # channel is gone, so a declared generic support skill enters the planning
+    # catalog like any other skill and resolves to its owning agent.
+    draft = {"name": "WF", "steps": [{"name": "step1", "subtasks": [
+        {"agent": "catalog", "skill": "s1", "description": "Coordinate the request"},
+    ], "next": []}]}
+    model = JsonModel(draft)
+    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
 
-    def test_non_english_plan_is_corrected_on_a_second_attempt(self, generator, mock_llm):
-        chinese_plan = json.dumps({
-            "name": "SPG flow",
-            "steps": [{"name": "step1", "subtasks": [{
-                "description": "执行诊断",
-                "agent": "agent-a", "skill": "skill-a",
-            }], "next": []}],
-        })
-        mock_llm.ask_llm.side_effect = [
-            ("", f'```json\n{chinese_plan}\n```'),
-            ("", f'```json\n{_clean_spg_psop_json()}\n```'),
-        ]
-        preflow = SimpleNamespace(steps_md="SPG process", name="SPG flow", id="pf-9")
+    workflow = PsopGenerator().generate_from_sop_text(
+        PreFlow(name="SOP", steps_md="Coordinate the request"),
+        [_card("Support", [AgentSkill(id="support", name="General Orchestration Support")])],
+    )
 
-        workflow = generator.generate_psop_workflow(
-            preflow, [_card("agent-a", [_skill("skill-a")])], visual_spg=True)
+    task = workflow.steps[0].subtasks[0]
+    assert task.agent == "Support" and task.skill == "General Orchestration Support"
+    assert "General Orchestration Support" in model.prompts[0]
 
-        assert workflow.steps[0].subtasks[0].description == "Run the diagnosis"
-        correction_prompt = mock_llm.ask_llm.call_args_list[1].args[0]
-        assert "Correct the previous PSOP" in correction_prompt
 
-    def test_dangling_structure_is_rejected_before_omission(self, generator, mock_llm):
-        dangling = json.dumps({
-            "name": "SPG flow",
-            "steps": [{"name": "step1", "subtasks": [{
-                "description": "Run the diagnosis",
-                "agent": "agent-a", "skill": "skill-a",
-            }], "next": [{"step": "ghost", "condition": ""}]}],
-        })
-        mock_llm.ask_llm.side_effect = [
-            ("", f'```json\n{dangling}\n```'),
-            ("", f'```json\n{dangling}\n```'),
-        ]
-        preflow = SimpleNamespace(steps_md="SPG process", name="SPG flow", id="pf-9")
+def test_llm_failure_keeps_its_original_cause(monkeypatch):
+    # Migrated from TestBuildPsopStructure.test_llm_failure_keeps_its_cause:
+    # both planning attempts fail, and the raised error keeps the original
+    # model-call exception reachable through the cause chain.
+    model = JsonModel(RuntimeError("llm down"), RuntimeError("llm down"))
+    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
 
-        with pytest.raises(WorkflowGeneratorError, match="Visual SPG planning failed"):
-            generator.generate_psop_workflow(
-                preflow, [_card("agent-a", [_skill("skill-a")])], visual_spg=True)
+    with pytest.raises(WorkflowGeneratorError, match="Workflow planning model call failed") as exc_info:
+        PsopGenerator().generate_from_sop_text(PreFlow(name="SOP", steps_md="Action A"), [_card("Worker A")])
 
-    def test_plan_without_any_usable_skill_is_rejected(self, generator):
-        preflow = SimpleNamespace(steps_md="SPG process", name="SPG flow", id="pf-9")
+    chain = []
+    cause = exc_info.value.__cause__
+    while cause is not None:
+        chain.append(cause)
+        cause = cause.__cause__
+    assert any(isinstance(item, RuntimeError) and str(item) == "llm down" for item in chain)
 
-        with pytest.raises(WorkflowGeneratorError, match="No available Agent or role skills"):
-            generator.generate_psop_workflow(preflow, [], visual_spg=True)
+
+def test_invalid_plan_is_corrected_on_a_second_attempt(monkeypatch):
+    # Migrated from TestVisualSpgGeneration.test_non_english_plan_is_corrected_on_a_second_attempt:
+    # the correction retry is generic now; the corrected second draft wins and
+    # the correction prompt carries the first draft's failure.
+    bad_draft = {"name": "WF", "steps": [{"name": "step1", "subtasks": [
+        {"agent": "catalog", "skill": "s9", "description": "执行诊断"},
+    ], "next": []}]}
+    good_draft = {"name": "WF", "steps": [{"name": "step1", "subtasks": [
+        {"agent": "catalog", "skill": "s1", "description": "Run the diagnosis"},
+    ], "next": []}]}
+    model = JsonModel(bad_draft, good_draft)
+    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
+
+    workflow = PsopGenerator().generate_from_sop_text(
+        PreFlow(name="SOP", steps_md="Run the diagnosis"), [_card("Worker A")])
+
+    assert workflow.steps[0].subtasks[0].description == "Run the diagnosis"
+    correction_prompt = model.prompts[1]
+    assert "Correct the previous PSOP" in correction_prompt
+    assert "Invalid catalog skill reference in: step1" in correction_prompt
+
+
+def test_draft_with_a_dangling_transition_is_rejected(monkeypatch):
+    # Migrated from TestVisualSpgGeneration.test_dangling_structure_is_rejected_before_omission:
+    # a plan whose transition targets a step it never planned is invalid.
+    draft = {"name": "SPG flow", "steps": [{"name": "step1", "subtasks": [
+        {"agent": "catalog", "skill": "s1", "description": "Run the diagnosis"},
+    ], "next": [{"step": "ghost", "condition": ""}]}]}
+    model = JsonModel(draft, draft)
+    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
+
+    with pytest.raises(WorkflowGeneratorError,
+                       match=r"Invalid workflow graph: .*references unknown step 'ghost'"):
+        PsopGenerator().generate_from_sop_text(
+            PreFlow(name="SPG flow", steps_md="SPG process"), [_card("Worker A")])
+
+
+def test_sop_generation_leaves_server_owned_fields_unset(monkeypatch):
+    # Migrated from TestVisualSpgGeneration.test_catalog_skill_plans_an_instance_workflow:
+    # provenance stamping (source) moved to the server layer, so the generator
+    # returns instance-bound tasks without fabricating server-owned fields.
+    model = JsonModel(planning_draft("s1"))
+    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
+    preflow = PreFlow(name="SPG flow", steps_md="SPG process")
+
+    workflow = PsopGenerator().generate_from_sop_text(preflow, [_card("Worker A")])
+
+    assert isinstance(workflow, PSOP)
+    assert workflow.name == "SPG flow"
+    assert workflow.related_preflow == preflow.id
+    assert workflow.source is None
+    assert workflow.user_intent is None
+    task = workflow.steps[0].subtasks[0]
+    assert task.binding == "instance"
+    assert task.agent == "Worker A" and task.skill == "Lookup"
+
+
+def test_sop_prompt_directs_the_model_to_omit_unsupported_actions(monkeypatch):
+    # Migrated from TestVisualSpgGeneration.test_unmatched_steps_and_their_dependents_are_omitted:
+    # pruning of steps no agent can perform moved from code into the planning
+    # prompt; unmatched references and dangling transitions stay hard errors.
+    model = JsonModel(planning_draft("s1"))
+    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
+
+    PsopGenerator().generate_from_sop_text(
+        PreFlow(name="SPG", steps_md="Analyze the incident, wait for human approval and perform on-site repair."),
+        [_card("Worker A")],
+    )
+
+    prompt = model.prompts[0]
+    assert "Leave unsupported source actions out of the output" in prompt
+    assert "plan the flow using the available skills" in prompt
+    assert "Keep transitions and context references consistent with the selected actions" in prompt
