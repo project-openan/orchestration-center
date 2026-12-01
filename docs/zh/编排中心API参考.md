@@ -734,6 +734,7 @@ if not terminal:
   | status       | string    | 执行状态: success, failed, stopped |
   | step_count   | integer   | 执行的步骤数                   |
   | error        | string    | 错误信息（如有）               |
+  | error_code   | string    | 已知失败的稳定错误码，例如 `LEGACY_CREDENTIAL_REVISION_EXPIRED`；否则为 `null` |
 
 - 返回示例
 
@@ -751,7 +752,8 @@ if not terminal:
               "completed_at": "2026-06-02T07:01:25.492Z",
               "status": "success",
               "step_count": 4,
-              "error": null
+              "error": null,
+              "error_code": null
           }
       ]
   }
@@ -822,7 +824,8 @@ if not terminal:
             "execution_history": [ ... ],
             "final_psop": { ... },
             "events": [ ... ],
-            "error": null
+            "error": null,
+            "error_code": null
         }
     }
     ```
@@ -860,7 +863,7 @@ if not terminal:
 | GET    | `/rest/v1/orchestrate/sandbox/verifications/{verification_id}/events` | 获取执行事件 |
 | DELETE | `/rest/v1/orchestrate/sandbox/verifications/{verification_id}` | 取消运行中的验证或删除持久化报告 |
 
-已完成报告负载包含 `status`、`report` 和 `events`。`report` 包含结论、静态检查、执行路径、上下文链路、Stub 交互、风险、建议和可选错误信息。删除运行中验证时会先取消后台任务，再移除报告；删除操作不可恢复，响应返回 `data.deleted = <verification_id>`。
+已完成报告负载包含 `status`、`report` 和 `events`。`report` 包含结论、静态检查、执行路径、上下文链路、Stub 交互、风险、建议、可选错误信息 `error`，以及 `error_code`（已知失败的稳定错误码，例如 `LEGACY_CREDENTIAL_REVISION_EXPIRED`，否则为 `null`）。删除运行中验证时会先取消后台任务，再移除报告；删除操作不可恢复，响应返回 `data.deleted = <verification_id>`。
 
 ### Stub 模板存储
 
@@ -932,6 +935,7 @@ if not terminal:
 | final_psop        | object \| null   | 执行完成时带任务状态的最终 PSOP 快照                       |
 | events            | array[object]    | Agent 交互事件记录（`agent_request` / `agent_response` 事件） |
 | error             | string \| null   | 执行失败时的错误信息                                      |
+| error_code        | string \| null   | 已知失败的稳定、可供程序判断的错误码，例如 `LEGACY_CREDENTIAL_REVISION_EXPIRED`；失败无错误码或记录早于该字段时为 `null`。请依据此字段而非 `error` 文本判断 |
 
 ---
 

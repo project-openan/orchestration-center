@@ -20,7 +20,9 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from orchestrate.core.error_codes import stable_error_code
 
 
 class ExecutionStatus(str, Enum):
@@ -45,6 +47,8 @@ class ExecutionRecord(BaseModel):
     events: List[Dict[str, Any]] = Field(default_factory=list,
                                            description="Agent interaction events for replay")
     error: Optional[str] = Field(None, description="Error message if execution failed")
+    error_code: Optional[str] = Field(None, description="Stable machine-readable code for a known failure, "
+                                                        "e.g. LEGACY_CREDENTIAL_REVISION_EXPIRED; null otherwise")
     catalog_version: Optional[str] = Field(None, description="Approved role catalog release the workflow was resolved against")
     config_version: Optional[str] = Field(None, description="Instance registry release used for role resolution")
     policy_version: Optional[str] = Field(None, description="Binding policy version applied during resolution")
@@ -56,3 +60,9 @@ class ExecutionRecord(BaseModel):
     snapshot_fingerprint: Optional[str] = None
     confirm_fingerprint: Optional[str] = Field(None, description="Preview confirmation digest the execution was confirmed against; absent for legacy entries without a confirmation digest")
     overrides_applied: Optional[Dict[str, Any]] = Field(None, description="Manual re-selection traceability: task_overrides, group_overrides and tie_break applied to the resolution")
+
+    @field_validator("error_code", mode="before")
+    @classmethod
+    def _stable_error_code(cls, value):
+        # Only well-formed stable codes are stored; anything else reads as None (#230).
+        return stable_error_code(value)

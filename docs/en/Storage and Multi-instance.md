@@ -28,6 +28,7 @@ All replicas need matching role/auth/model configuration. Each API replica also 
 ## Execution contract
 
 Both `/rest/v1/orchestrate` and `/api/v1` expose `POST /runs`, `GET /runs`, `GET /runs/{id}`, `GET /runs/{id}/events?after_seq=N`, and `POST /runs/{id}/cancel`. Submission returns 202 and supports Idempotency-Key. SSE accepts Last-Event-ID and returns replayable event IDs. A consistent state snapshot includes as_of_seq. Expired/gapped history fails explicitly; transport can redeliver events.
+Run snapshots and `run_status` events carry `error` and `error_code`. `error_code` is a stable code for a known failure, such as `LEGACY_CREDENTIAL_REVISION_EXPIRED`, and `null` otherwise; match on it instead of the `error` text.
 Cluster-mode legacy execution routes require Idempotency-Key or request_key and delegate to the durable API. The shipped designer does not send that key yet, so these routes answer 428 in cluster mode until the frontend update lands; programmatic clients must supply a stable key per execution, request cancellation explicitly, and may resume an accepted run after a same-tab refresh. Closing a durable subscription does not cancel the task. Single-mode legacy SSE retains its previous lifecycle.
 Run ownership also applies to execution-history aliases. Existing history stays in its legacy shared workspace.
 

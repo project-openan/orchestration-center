@@ -267,7 +267,8 @@ deployment start with a legacy value during a migration.
 Durable runs already submitted keep running across that rewrite: it changes only how the
 password is stored, while a real password change still stops them. A run submitted before the
 upgrade is accepted for up to 30 days after this release first started; after that it fails with
-an error that starts with `LEGACY_CREDENTIAL_REVISION_EXPIRED:`. Submit such a run again.
+an error that starts with `LEGACY_CREDENTIAL_REVISION_EXPIRED:`, and its `error_code` field is
+`LEGACY_CREDENTIAL_REVISION_EXPIRED`. Submit such a run again.
 
 The bcrypt value contains `$`. In a Docker Compose `.env` file or YAML, write each `$` as `$$`
 so Compose does not treat it as a variable. Missing authentication configuration rejects startup; there is no anonymous development mode.

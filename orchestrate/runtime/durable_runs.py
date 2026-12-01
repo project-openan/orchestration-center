@@ -15,6 +15,7 @@ import math
 import re
 from uuid import uuid4
 
+from orchestrate.core.error_codes import stable_error_code
 from orchestrate.persistence.errors import StorageConflictError, StorageValidationError, StorageUnavailableError
 
 TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
@@ -238,13 +239,21 @@ class JobRepository:
             )
             self.documents.save("run_jobs", job_id, job)
 
-    def finish(self, job_id, owner, fence, status, result=None, error=None):
+    def finish(self, job_id, owner, fence, status, result=None, error=None, error_code=None):
+        """Record the terminal state.
+
+        ``error`` is the human-readable message; ``error_code`` is an optional
+        stable, machine-readable code for known failures (#230). A value that
+        is not a well-formed code is stored as None.
+        """
+        error_code = stable_error_code(error_code)
         if status not in TERMINAL | {"reconciliation_required"}:
             raise StorageValidationError("Invalid final run state")
         with self.documents.transaction():
             job = self._owned(job_id, owner, fence)
-            job.update(status=status, result=result, error=error, updated_at=self._now())
-            event = dict(type="run_status", data=dict(execution_id=job_id, status=status, error=error))
+            job.update(status=status, result=result, error=error, error_code=error_code, updated_at=self._now())
+            event = dict(type="run_status",
+                         data=dict(execution_id=job_id, status=status, error=error, error_code=error_code))
             self._append(job, event)
             self.documents.save("run_jobs", job_id, job)
             return job
@@ -309,13 +318,18 @@ class JobRepository:
             job.update(
                 status="reconciliation_required",
                 error="Execution owner lost; remote outcome requires reconciliation",
+                error_code=None,
                 fence=job["fence"] + 1,
                 lease_until=0,
                 updated_at=self._now(),
             )
-            self._append(
-                job, dict(type="run_status", data={"execution_id": job_id, "status": "reconciliation_required"})
-            )
+            # Same field set as the run_status event written by finish().
+            self._append(job, dict(type="run_status", data={
+                "execution_id": job_id,
+                "status": "reconciliation_required",
+                "error": job["error"],
+                "error_code": None,
+            }))
             self.documents.save("run_jobs", job_id, job)
             return job
 
@@ -335,6 +349,8 @@ def run_snapshot(job):
     )
     return {
         **{k: job[k] for k in keys},
+        # Jobs finished before #230 have no error_code.
+        "error_code": job.get("error_code"),
         "host_task_id": job.get("host_task_id"),
         "host_context_id": job.get("host_context_id"),
         "execution_id": job["job_id"],

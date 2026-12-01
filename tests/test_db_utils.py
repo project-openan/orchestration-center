@@ -164,6 +164,22 @@ class TestDbListExecutionRecords:
             assert result[0]["psop_name"] == "WF1"
             assert result[0]["error"] is None
 
+    def test_error_code_is_listed_and_null_for_older_rows(self):
+        from orchestrate.handlers.execution_record_processor import db_list_execution_records
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.fetchall.return_value = [
+            ("e1", "psop1", "WF1", None, None, "failed", 0,
+             '{"error": "LEGACY_CREDENTIAL_REVISION_EXPIRED: ...", '
+             '"error_code": "LEGACY_CREDENTIAL_REVISION_EXPIRED"}'),
+            ("e2", "psop1", "WF1", None, None, "failed", 0, '{"error": "boom"}'),
+            ("e3", "psop1", "WF1", None, None, "success", 0, None),
+        ]
+        mock_conn.cursor.return_value = mock_cur
+        with patch("orchestrate.handlers.execution_record_processor.create_connection", return_value=mock_conn):
+            result = db_list_execution_records()
+        assert [row["error_code"] for row in result] == ["LEGACY_CREDENTIAL_REVISION_EXPIRED", None, None]
+
     def test_empty_results(self):
         from orchestrate.handlers.execution_record_processor import db_list_execution_records
         mock_conn = MagicMock()
