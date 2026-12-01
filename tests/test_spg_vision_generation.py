@@ -12,8 +12,6 @@ from workflow_engine.core.workflow_validator import find_workflow_errors
 
 from common.llm.config.model_sources import load_model_configs
 from common.llm.provider.generic_llm import GenericLLM
-from orchestrate.core.model.preflow import PreFlow
-from orchestrate.core.psop_generator import PsopGenerator
 from orchestrate.solution_package.vision_generation import parse_visual_chapter
 
 
@@ -31,38 +29,6 @@ def test_visual_parse_uses_full_text_and_numbered_page_images(tmp_path):
     assert "Context outside the flow" in prompt and "Original workflow" in prompt
     assert "[1, 2]" in prompt
     assert len(images) == 2 and all(image[:2] == bytes([255, 216]) for image in images)
-
-
-def test_visual_spg_preserves_the_available_branch_without_bypassing_an_omitted_approval(monkeypatch):
-    from a2a.types import AgentCard, AgentSkill
-
-    def step(name, skill, edges, layer=0, context_from=None):
-        return {"name": name, "layer": layer, "context_from": context_from,
-                "subtasks": [{"agent": "Desk", "skill": skill, "description": f"Execute {name}"}],
-                "next": [{"step": target, "condition": condition} for target, condition in edges]}
-
-    generated = {"name": "SPG", "user_intent": "Model-generated intent summary", "steps": [
-        step("diagnosis", "Analyze", [("approval", "A change is required"), ("report", "No change is required")]),
-        step("approval", "unmatched", [("apply_change", "The change was approved")]),
-        step("apply_change", "Change", [("end", "")], 1, ["approval"]),
-        step("report", "Report", [("end", "")]),
-    ]}
-    model = Mock()
-    model.ask_llm.return_value = "", json.dumps(generated)
-    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
-    cards = [AgentCard(name="Desk", skills=[AgentSkill(id=name, name=name) for name in ("Analyze", "Change", "Report")])]
-    output = PsopGenerator().generate_psop_workflow(
-        PreFlow(name="SPG", steps_md="Diagnose, approve changes, or report"), cards, visual_spg=True)
-    assert [step.name for step in output.steps] == ["diagnosis", "report"]
-    assert output.user_intent is None
-    prompt = model.ask_llm.call_args.args[0]
-    assert "## SPG PreFlow" in prompt
-    assert "## Visual SPG rules" in prompt
-    assert "## User Intent" not in prompt and '"user_intent"' not in prompt
-    assert [(edge.step, edge.condition) for edge in output.steps[0].next] == [
-        ("report", "No change is required"),
-    ]
-    assert not find_workflow_errors(Workflow.from_dict(output.model_dump(mode="json")))
 
 
 def test_yaml_opt_in_and_multimodal_payload(tmp_path):
@@ -87,3 +53,119 @@ def test_yaml_opt_in_and_multimodal_payload(tmp_path):
     ]
     client.ask_llm("Still text")
     assert received["messages"][0]["content"] == "Still text"
+
+
+# ===========================================================================
+# Visual SPG intake contracts: budget guards, chapter resolution and model
+# failure handling wrap every garbage input into a stable error type.
+# ===========================================================================
+
+from types import SimpleNamespace  # noqa: E402
+
+import pytest  # noqa: E402
+
+from orchestrate.solution_package.vision_generation import (  # noqa: E402
+    ChapterNotFoundError,
+    PDFParsingError,
+    parse_visual_chapter,
+    vision_profile,
+)
+
+
+def _flow_pdf(tmp_path, page_count=2, toc=None, text=None):
+    source = tmp_path / "spg.pdf"
+    with fitz.open() as pdf:
+        for index in range(page_count):
+            page = pdf.new_page()
+            if text:
+                page.insert_text((30, 30), text)
+            else:
+                page.insert_text((30, 30), f"Page {index + 1} of the flow")
+        pdf.set_toc(toc or [[1, "5. Interaction Flow", 1]])
+        pdf.save(source)
+    return source
+
+
+def test_vision_profile_hashes_only_image_capable_chat_models(monkeypatch):
+    monkeypatch.setattr(
+        "orchestrate.solution_package.vision_generation.get_model_config",
+        lambda capability: SimpleNamespace(
+            model="synthetic", url="https://example.invalid/chat",
+            body={"temperature": 0}, input_modalities=["text", "image"],
+        ),
+    )
+    profile = vision_profile()
+    assert profile is not None and len(profile) == 64
+
+    monkeypatch.setattr(
+        "orchestrate.solution_package.vision_generation.get_model_config",
+        lambda capability: SimpleNamespace(
+            model="synthetic", url="https://example.invalid/chat",
+            body={}, input_modalities=["text"],
+        ),
+    )
+    assert vision_profile() is None
+
+
+def test_vision_parse_rejects_documents_beyond_the_page_budget(tmp_path):
+    source = _flow_pdf(tmp_path, page_count=81)  # MAX_PDF_PAGES + 1
+
+    with pytest.raises(PDFParsingError, match="expects 1"):
+        parse_visual_chapter(source)
+
+
+def test_vision_parse_reports_a_missing_flow_chapter(tmp_path):
+    source = _flow_pdf(tmp_path, toc=[[1, "1. Overview", 1]])
+
+    with pytest.raises(ChapterNotFoundError, match="SPG chapter not found"):
+        parse_visual_chapter(source)
+
+
+def test_vision_parse_rejects_flow_sections_beyond_the_image_budget(tmp_path):
+    source = _flow_pdf(
+        tmp_path,
+        page_count=12,
+        toc=[[1, "5. Interaction Flow", 1], [1, "9. Next Chapter", 10]],
+    )
+
+    with pytest.raises(PDFParsingError, match="at most 8 pages"):
+        parse_visual_chapter(source)
+
+
+def test_vision_parse_rejects_documents_over_the_text_budget(tmp_path):
+    source = tmp_path / "spg.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        # Tiny font keeps the lines inside the page box while the extracted
+        # document text crosses the 240k character budget.
+        for line in range(40):
+            page.insert_text((2, 2 + line * 1.2), "word " * 2000, fontsize=0.5)
+        pdf.set_toc([[1, "5. Interaction Flow", 1]])
+        pdf.save(source)
+
+    with pytest.raises(PDFParsingError, match="text budget"):
+        parse_visual_chapter(source)
+
+
+def test_vision_parse_wraps_unreadable_files(tmp_path):
+    corrupt = tmp_path / "corrupt.pdf"
+    corrupt.write_bytes(b"%PDF-1.4 broken content")
+
+    with pytest.raises(PDFParsingError, match="Unable to read the SPG PDF"):
+        parse_visual_chapter(corrupt)
+
+
+def test_vision_parse_wraps_model_call_failures(tmp_path):
+    model = Mock()
+    model.ask_with_images.side_effect = RuntimeError("model unreachable")
+
+    with pytest.raises(PDFParsingError, match="Visual SPG model call failed"):
+        parse_visual_chapter(_flow_pdf(tmp_path), llm=model)
+
+
+def test_vision_parse_rejects_an_empty_model_answer(tmp_path):
+    model = Mock()
+    model.ask_with_images.return_value = "", "   "
+
+    with pytest.raises(PDFParsingError, match="returned no PreFlow"):
+        parse_visual_chapter(_flow_pdf(tmp_path), llm=model)

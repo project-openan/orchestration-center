@@ -81,7 +81,7 @@ class TestOrchestrateSop:
              patch("common.custom.HandlerRegistry") as mock_reg:
             mock_cards.return_value = [MagicMock()]
             mock_gen = MagicMock()
-            mock_gen.generate_psop_workflow.return_value = mock_psop
+            mock_gen.generate_from_sop_text.return_value = mock_psop
             mock_gen_class.return_value = mock_gen
             mock_handler = MagicMock()
             mock_reg.get_handler.return_value = mock_handler
@@ -93,7 +93,7 @@ class TestOrchestrateSop:
             body = resp.json()
             assert body["code"] == 201
             assert body["status"] == "success"
-            mock_gen.generate_psop_workflow.assert_called_once()
+            mock_gen.generate_from_sop_text.assert_called_once()
             mock_handler.handle.assert_called_once()
 
     def test_sop_missing_content_and_file(self, client):
@@ -125,7 +125,7 @@ class TestOrchestrateSop:
              patch("common.custom.HandlerRegistry") as mock_reg:
             mock_cards.return_value = [MagicMock()]
             mock_gen = MagicMock()
-            mock_gen.generate_psop_workflow.return_value = mock_psop
+            mock_gen.generate_from_sop_text.return_value = mock_psop
             mock_gen_class.return_value = mock_gen
             mock_reg.get_handler.return_value = MagicMock()
             resp = client.post(
@@ -158,7 +158,7 @@ class TestOrchestrateSop:
              patch("orchestrate.server.external_api.PsopGenerator") as mock_gen_class:
             mock_cards.return_value = [MagicMock()]
             mock_gen = MagicMock()
-            mock_gen.generate_psop_workflow.side_effect = RuntimeError("LLM failed")
+            mock_gen.generate_from_sop_text.side_effect = RuntimeError("LLM failed")
             mock_gen_class.return_value = mock_gen
             resp = client.post(
                 "/api/v1/orchestrate/sop",
@@ -176,11 +176,11 @@ class TestOrchestrateIntent:
         mock_psop = MagicMock()
         mock_psop.model_dump.return_value = _make_psop_dict()
         with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as mock_cards, \
-             patch("orchestrate.server.external_api.IntentPsopGenerator") as mock_gen_class, \
+             patch("orchestrate.server.external_api.PsopGenerator") as mock_gen_class, \
              patch("common.custom.HandlerRegistry") as mock_reg:
             mock_cards.return_value = [MagicMock()]
             mock_gen = MagicMock()
-            mock_gen.generate_psop_from_intent.return_value = mock_psop
+            mock_gen.generate_from_intent.return_value = mock_psop
             mock_gen_class.return_value = mock_gen
             mock_reg.get_handler.return_value = MagicMock()
             resp = client.post(
@@ -196,10 +196,10 @@ class TestOrchestrateIntent:
 
     def test_intent_generator_error(self, client):
         with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as mock_cards, \
-             patch("orchestrate.server.external_api.IntentPsopGenerator") as mock_gen_class:
+             patch("orchestrate.server.external_api.PsopGenerator") as mock_gen_class:
             mock_cards.return_value = [MagicMock()]
             mock_gen = MagicMock()
-            mock_gen.generate_psop_from_intent.side_effect = ValueError("bad intent")
+            mock_gen.generate_from_intent.side_effect = ValueError("bad intent")
             mock_gen_class.return_value = mock_gen
             resp = client.post(
                 "/api/v1/orchestrate/intent",
@@ -554,7 +554,7 @@ class TestOrchestrateSopCatalogGate:
              patch("orchestrate.server.external_api.PsopGenerator") as mock_gen_class:
             mock_cards.return_value = [MagicMock()]
             mock_gen = MagicMock()
-            mock_gen.generate_psop_workflow.return_value = psop
+            mock_gen.generate_from_sop_text.return_value = psop
             mock_gen_class.return_value = mock_gen
             return client.post("/api/v1/orchestrate/sop", json={"sop_content": "Step 1"})
 
@@ -650,91 +650,18 @@ class TestOrchestrateSopErrorContract:
         assert resp.status_code == 400
         assert resp.json()["detail"] == "Not a valid PDF file"
 
-    def test_pdf_missing_flow_chapter_rejected_with_400(self, client, monkeypatch):
-        parser = MagicMock()
-        parser.parse_pdf_chapter.return_value = ""
-        with patch("orchestrate.server.external_api.vision_profile", return_value=None), \
-             patch("orchestrate.server.external_api.SolutionPackageParser", return_value=parser):
-            resp = client.post(
-                "/api/v1/orchestrate/sop",
-                files={"file": ("manual.pdf", b"%PDF-1.4 minimal", "application/pdf")},
-            )
-        assert resp.status_code == 400
-        assert resp.json()["detail"] == "Chapter '5. Interaction Flow' not found in PDF"
-        parser.parse_pdf_chapter.assert_called_once()
-
-    def test_pdf_parsing_valueerror_maps_to_400(self, client, monkeypatch):
-        parser = MagicMock()
-        parser.parse_pdf_chapter.side_effect = ValueError("encrypted pdf")
-        with patch("orchestrate.server.external_api.vision_profile", return_value=None), \
-             patch("orchestrate.server.external_api.SolutionPackageParser", return_value=parser):
-            resp = client.post(
-                "/api/v1/orchestrate/sop",
-                files={"file": ("manual.pdf", b"%PDF-1.4", "application/pdf")},
-            )
-        assert resp.status_code == 400
-        assert "PDF parsing failed" in resp.json()["detail"]
-
-    def test_pdf_parsing_unexpected_error_maps_to_500(self, client, monkeypatch):
-        parser = MagicMock()
-        parser.parse_pdf_chapter.side_effect = RuntimeError("lib crash")
-        with patch("orchestrate.server.external_api.vision_profile", return_value=None), \
-             patch("orchestrate.server.external_api.SolutionPackageParser", return_value=parser):
-            resp = client.post(
-                "/api/v1/orchestrate/sop",
-                files={"file": ("manual.pdf", b"%PDF-1.4", "application/pdf")},
-            )
-        assert resp.status_code == 500
-        assert resp.json()["detail"].startswith("PDF parsing failed")
-
-    def test_pdf_upload_generates_workflow_without_user_intent(self, client, monkeypatch):
-        mock_psop = MagicMock()
-        mock_psop.model_dump.return_value = _make_psop_dict()
-        parser = MagicMock()
-        parser.parse_pdf_chapter.return_value = "5. Interaction Flow\nstep 1"
-        handler, saved = _recording_save()
-        with patch("orchestrate.server.external_api.vision_profile", return_value=None), \
-             patch("orchestrate.server.external_api.SolutionPackageParser", return_value=parser), \
-             patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards, \
-             patch("orchestrate.server.external_api.PsopGenerator") as gen_class, \
-             patch("orchestrate.core.shared_handlers.SharedHandlers._save_handle", handler):
-            cards.return_value = []
-            gen = MagicMock()
-            gen.generate_psop_workflow.return_value = mock_psop
-            gen_class.return_value = gen
-            resp = client.post(
-                "/api/v1/orchestrate/sop",
-                files={"file": ("install guide.pdf", b"%PDF-1.4", "application/pdf")},
-            )
-        assert resp.status_code == 201
-        assert resp.json()["data"] == _make_psop_dict()
-        assert len(saved) == 1
-        # PDF-derived SOP is design-time material, not runtime user intent.
-        assert mock_psop.user_intent is None
-        assert mock_psop.related_preflow is not None
-
-    def test_pdf_visual_profile_runs_visual_chapter_and_marks_generation(self, client, monkeypatch):
-        mock_psop = MagicMock()
-        mock_psop.model_dump.return_value = _make_psop_dict()
-        parser = MagicMock()
-        handler, saved = _recording_save()
-        with patch("orchestrate.server.external_api.vision_profile", return_value=object()), \
-             patch("orchestrate.server.external_api.parse_visual_chapter",
-                   return_value=(None, "visual chapter md")), \
-             patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards, \
-             patch("orchestrate.server.external_api.PsopGenerator") as gen_class, \
-             patch("orchestrate.core.shared_handlers.SharedHandlers._save_handle", handler):
-            cards.return_value = []
-            gen = MagicMock()
-            gen.generate_psop_workflow.return_value = mock_psop
-            gen_class.return_value = gen
-            resp = client.post(
-                "/api/v1/orchestrate/sop",
-                files={"file": ("scan.pdf", b"%PDF-1.4", "application/pdf")},
-            )
-        assert resp.status_code == 201
-        parser.parse_pdf_chapter.assert_not_called()
-        assert gen.generate_psop_workflow.call_args.kwargs.get("visual_spg") is True
+    @pytest.mark.parametrize("parser_result, expected_status", [("", 400), (ValueError("encrypted PDF"), 400),
+                                                                 (RuntimeError("parser failed"), 500)])
+    def test_pdf_parse_errors(self, client, parser_result, expected_status):
+        with patch("orchestrate.server.external_api.parse_spg_chapter") as parse:
+            if isinstance(parser_result, Exception):
+                parse.side_effect = parser_result
+            else:
+                parse.return_value = parser_result
+            response = client.post("/api/v1/orchestrate/sop",
+                                   files={"file": ("spg.pdf", b"%PDF-1.4", "application/pdf")})
+        assert response.status_code == expected_status
+        parse.assert_called_once()
 
     def test_sop_requires_content_or_file(self, client):
         resp = client.post("/api/v1/orchestrate/sop", data={})
@@ -1299,10 +1226,10 @@ class TestExecuteAutoRoleResolution:
 class TestOrchestrateIntentCatalogGate:
     def _post(self, client, psop):
         with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as mock_cards, \
-             patch("orchestrate.server.external_api.IntentPsopGenerator") as mock_gen_class:
+             patch("orchestrate.server.external_api.PsopGenerator") as mock_gen_class:
             mock_cards.return_value = [MagicMock()]
             mock_gen = MagicMock()
-            mock_gen.generate_psop_from_intent.return_value = psop
+            mock_gen.generate_from_intent.return_value = psop
             mock_gen_class.return_value = mock_gen
             return client.post("/api/v1/orchestrate/intent", json={"intent": "optimize energy"})
 

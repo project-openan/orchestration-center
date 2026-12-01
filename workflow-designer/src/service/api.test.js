@@ -31,8 +31,6 @@ import {
   delWorkflowById,
   getTemplates,
   importTemplate,
-  parsePdf,
-  handlePlan,
   generateWorkflowFromIntent,
   getStartProcessStreamUrl,
   matchWorkflows,
@@ -280,54 +278,9 @@ describe('api service', () => {
   });
 
   describe('More api instance requests', () => {
-    it('parsePdf should handle successful response', async () => {
+    it('queries an exact catalog version', async () => {
       const mockApi = axios.create();
-      const mockFile = new File([''], 'test.pdf', { type: 'application/pdf' });
-      const mockContent = { key: 'value' };
-      mockApi.post.mockResolvedValue({ status: 'success', data: mockContent });
-
-      const result = await parsePdf(mockFile);
-      expect(result).toEqual({ key: 'value' });
-      // No explicit Content-Type: passing a FormData body lets axios generate
-      // the multipart boundary itself. A manually-set header without one
-      // would break multipart parsing server-side.
-      expect(mockApi.post).toHaveBeenCalledWith(
-        expect.stringContaining('/rest/v1/orchestrate/parse-pdf'),
-        expect.any(FormData)
-      );
-    });
-
-    it('parsePdf should throw error when status is not success', async () => {
-      const mockApi = axios.create();
-      const mockFile = new File([''], 'test.pdf', { type: 'application/pdf' });
-      mockApi.post.mockResolvedValue({ status: 'error', message: 'Parse failed' });
-
-      await expect(parsePdf(mockFile)).rejects.toThrow('Parse failed');
-    });
-
-    it('handlePlan should handle successful response', async () => {
-      const mockApi = axios.create();
-      const preflow = {};
-      const agentCards = [];
-      const mockData = { plan: 'test' };
-      mockApi.post.mockResolvedValue({ status: 'success', data: mockData });
-
-      const result = await handlePlan(preflow, agentCards);
-      expect(result).toEqual({ plan: 'test' });
-      expect(mockApi.post).toHaveBeenCalledWith(
-        expect.stringContaining('/rest/v1/orchestrate/generate-from-preflow'),
-        { preflow, agent_cards: agentCards }
-      );
-    });
-
-    it('sends role options without AgentCards and queries the exact catalog version', async () => {
-      const mockApi = axios.create();
-      mockApi.post.mockResolvedValue({ status: 'success', data: { id: 'wf' } });
       mockApi.get.mockResolvedValue({ status: 'success', data: { catalog_version: 'v1', roles: [] } });
-      await handlePlan({ name: 'Input' }, undefined, { binding: 'role', catalog_version: 'v1', ignored: true });
-      expect(mockApi.post).toHaveBeenCalledWith(expect.stringContaining('/generate-from-preflow'), {
-        preflow: { name: 'Input' }, binding: 'role', catalog_version: 'v1',
-      });
       await getRoleCatalog('v1');
       expect(mockApi.get).toHaveBeenCalledWith(expect.stringContaining('/role-catalog'), { params: { catalog_version: 'v1' } });
     });
@@ -339,13 +292,6 @@ describe('api service', () => {
         .rejects.toThrow('INVALID_ROLE_SKILL: Unapproved reference');
     });
 
-    it('handlePlan should throw error when status is not success', async () => {
-      const mockApi = axios.create();
-      mockApi.post.mockResolvedValue({ status: 'error', message: 'Plan failed' });
-
-      await expect(handlePlan({}, [])).rejects.toThrow('Plan failed');
-    });
-
     it('generateWorkflowFromIntent should handle successful response', async () => {
       const mockApi = axios.create();
       const intent = 'test intent';
@@ -355,8 +301,8 @@ describe('api service', () => {
       const result = await generateWorkflowFromIntent(intent);
       expect(result).toEqual(mockWorkflow);
       expect(mockApi.post).toHaveBeenCalledWith(
-        expect.stringContaining('/rest/v1/orchestrate/generate-from-intent'),
-        { user_intent: intent, workflow_name: "Generated Workflow" }
+        expect.stringContaining('/rest/v1/orchestrate/generate-psop'),
+        { source: 'intent', input: intent, name: "Generated Workflow" }
       );
     });
 
