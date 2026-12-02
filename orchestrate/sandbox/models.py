@@ -25,6 +25,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from orchestrate.core.error_codes import stable_error_code
 from orchestrate.validation.sandbox_validator import SandboxCheck, SandboxCheckStatus
 
 
@@ -135,8 +136,16 @@ class SandboxRunReport(BaseModel):
     risks: list[str] = Field(default_factory=list)
     suggestions: list[str] = Field(default_factory=list)
     error: str | None = None
+    # Stable machine-readable code for a known failure, e.g. LEGACY_CREDENTIAL_REVISION_EXPIRED (#230).
+    error_code: str | None = None
     events_truncated: bool = False
     report_truncated: bool = False
+
+    @field_validator("error_code", mode="before")
+    @classmethod
+    def _stable_error_code(cls, value):
+        # Only well-formed stable codes are stored; anything else reads as None.
+        return stable_error_code(value)
 
 
 _VARIABLE_PATTERN = re.compile(r"\{\{\s*([a-z_][a-z0-9_]*)\s*\}\}")

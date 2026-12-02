@@ -329,6 +329,7 @@ class WorkflowStorage:
                         "status": record.status,
                         "step_count": len(record.execution_history),
                         "error": record.error,
+                        "error_code": record.error_code,
                     })
             except Exception as e:
                 logger.error(f"Failed to read execution record {f.stem}: {e}")

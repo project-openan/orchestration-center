@@ -25,7 +25,7 @@ from orchestrate.core.model.psop import PSOP
 from orchestrate.core.persistence import WorkflowStorageError
 from orchestrate.persistence.documents import FileDocuments
 from orchestrate.persistence.errors import StorageConflictError, StorageUnavailableError, StorageValidationError
-from orchestrate.runtime.durable_runs import CursorExpired, JobRepository
+from orchestrate.runtime.durable_runs import CursorExpired, JobRepository, run_snapshot
 from orchestrate.server import access_password, credential_revision, durable_api
 from orchestrate.server.auth import SessionIdentity
 from orchestrate.server.durable_api import RunCoordinator, run_router
@@ -667,6 +667,98 @@ async def test_a_revoked_frozen_identity_fails_the_run_before_any_dispatch(tmp_p
     assert state["error"] == "Submitting identity is no longer permitted to execute"
     assert state["dispatch_attempt_id"] is None
     assert checks["count"] == 1  # refused once at admission; the engine was never constructed
+
+
+# ---------------------------------------------------------------------------
+# error_code on terminal job states (#230)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_expired_legacy_job_records_its_error_code_everywhere(tmp_path, monkeypatch):
+    """The code reaches the job, the run_status event, the public snapshot and the history record."""
+    docs = FileDocuments(tmp_path)
+    history = RecordingHistory()
+    monkeypatch.setattr(durable_api, "get_conf", lambda: {"access_password": "configured-hash"})
+    monkeypatch.setattr(durable_api, "current_context", lambda: SimpleNamespace(documents=docs))
+    epoch = docs.now() - credential_revision.LEGACY_MAX_AGE_SECONDS - 60  # the 30-day window has passed
+    docs.save(credential_revision.EPOCH_NAMESPACE, credential_revision.EPOCH_KEY, {"epoch": epoch})
+    set_engine_script(())
+    coordinator = RunCoordinator(docs, engine_factory=ScriptedEngine, history_repository=history)
+    legacy = {"credential_revision": hashlib.sha256(b"configured-hash").hexdigest()}
+    job = coordinator.repo.submit("execution", request_spec(identity=legacy), "user:alice")
+    submitted = docs.get("run_jobs", job["job_id"])
+    submitted["created_at"] = epoch - 60  # submitted before the upgrade
+    docs.save("run_jobs", job["job_id"], submitted)
+    await coordinator._execute(coordinator.repo.claim(job["job_id"], coordinator.owner))
+
+    code = credential_revision.LEGACY_EXPIRED_CODE
+    state, events = coordinator.repo.read_events(job["job_id"], "user:alice")
+    assert state["status"] == "failed"
+    assert state["error"].startswith(code + ":")  # the message is unchanged
+    assert state["error_code"] == code
+    status_event = [row["event"] for row in events if row["event"]["type"] == "run_status"][-1]
+    assert status_event["data"]["error_code"] == code
+    assert run_snapshot(state)["error_code"] == code
+    record = history.get(job["job_id"])
+    assert record.error_code == code and record.error == state["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_without_a_code_has_a_null_error_code(tmp_path, monkeypatch):
+    monkeypatch.setattr(durable_api, "get_conf", lambda: {"access_password": "configured-hash"})
+    history = RecordingHistory()
+    set_engine_script(())
+    coordinator = RunCoordinator(FileDocuments(tmp_path), engine_factory=ScriptedEngine, history_repository=history)
+    state = await execute_job(coordinator, request_spec(agent_cards=[]))
+    assert state["status"] == "failed"
+    assert state["error"] == "No agent cards available"
+    assert state["error_code"] is None
+    assert run_snapshot(state)["error_code"] is None
+    assert history.get(state["job_id"]).error_code is None
+
+
+def test_jobs_and_records_from_before_error_code_read_as_null(tmp_path):
+    from orchestrate.core.model.execution_record import ExecutionRecord
+
+    docs = FileDocuments(tmp_path)
+    repo = JobRepository(docs)
+    job = repo.submit("execution", request_spec(), "user:alice")
+    stored = docs.get("run_jobs", job["job_id"])
+    stored.pop("error_code", None)  # a job saved by an earlier release
+    assert "error_code" not in stored
+    assert run_snapshot(stored)["error_code"] is None
+    old_record = ExecutionRecord(psop_id="p1", status="failed", error="boom").model_dump(mode="json")
+    old_record.pop("error_code")
+    assert ExecutionRecord.model_validate(old_record).error_code is None
+
+
+def test_finish_stores_only_well_formed_error_codes(tmp_path):
+    """The storage boundary re-checks the code, whatever the caller passes (#231 review)."""
+    repo = JobRepository(FileDocuments(tmp_path))
+    job = repo.submit("execution", request_spec(), "user:alice")
+    claimed = repo.claim(job["job_id"], "owner-1")
+    finished = repo.finish(job["job_id"], "owner-1", claimed["fence"], "failed", error="boom", error_code="not a code")
+    assert finished["error_code"] is None
+    _, rows = repo.read_events(job["job_id"], "user:alice")
+    assert rows[-1]["event"]["data"]["error_code"] is None
+
+
+def test_owner_lost_run_status_event_has_the_same_fields_as_finish(tmp_path):
+    """Both run_status producers emit error and error_code, so clients can index them (#231 review)."""
+    docs = FileDocuments(tmp_path)
+    repo = JobRepository(docs, lease_seconds=1)
+    job = repo.submit("execution", request_spec(), "user:alice")
+    repo.claim(job["job_id"], "lost-owner")
+    aged = docs.get("run_jobs", job["job_id"])
+    aged["lease_until"] = docs.now() - 5
+    docs.save("run_jobs", job["job_id"], aged)
+    state = repo.observe_stale(job["job_id"])
+    _, rows = repo.read_events(job["job_id"], "user:alice")
+    event = [row["event"] for row in rows if row["event"]["type"] == "run_status"][-1]
+    assert set(event["data"]) == {"execution_id", "status", "error", "error_code"}
+    assert event["data"]["error"] == state["error"] == "Execution owner lost; remote outcome requires reconciliation"
+    assert event["data"]["error_code"] is None and state["error_code"] is None
 
 
 @pytest.mark.asyncio

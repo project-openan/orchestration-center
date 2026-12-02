@@ -783,6 +783,7 @@ if not terminal:
    | status        | string    | Execution status: success, failed, stopped       |
    | step_count    | integer   | Number of steps executed                         |
    | error         | string    | Error information (if any)                       |
+   | error_code    | string    | Stable code for a known failure, e.g. `LEGACY_CREDENTIAL_REVISION_EXPIRED`; `null` otherwise |
 
 - Response Example
 
@@ -800,7 +801,8 @@ if not terminal:
                "completed_at": "2026-06-02T07:01:25.492Z",
                "status": "success",
                "step_count": 4,
-               "error": null
+               "error": null,
+               "error_code": null
            }
        ]
    }
@@ -871,7 +873,8 @@ if not terminal:
             "execution_history": [ ... ],
             "final_psop": { ... },
             "events": [ ... ],
-            "error": null
+            "error": null,
+            "error_code": null
         }
     }
     ```
@@ -909,7 +912,7 @@ These editor-oriented endpoints are available only under `/rest/v1/orchestrate` 
 | GET    | `/rest/v1/orchestrate/sandbox/verifications/{verification_id}/events` | Get execution events |
 | DELETE | `/rest/v1/orchestrate/sandbox/verifications/{verification_id}` | Cancel an active run or delete its persisted report |
 
-A completed report payload contains `status`, `report`, and `events`. The `report` object includes verdict, static checks, execution path, context trace, Stub interactions, risks, suggestions, and optional error. Deletion cancels a queued/running task before removing its report and is permanent; the response returns `data.deleted = <verification_id>`.
+A completed report payload contains `status`, `report`, and `events`. The `report` object includes verdict, static checks, execution path, context trace, Stub interactions, risks, suggestions, optional `error`, and `error_code` (a stable code for a known failure such as `LEGACY_CREDENTIAL_REVISION_EXPIRED`, otherwise `null`). Deletion cancels a queued/running task before removing its report and is permanent; the response returns `data.deleted = <verification_id>`.
 
 ### Stub template storage
 
@@ -981,6 +984,7 @@ Templates are limited to 200 entries. Extra fields and non-whitelisted response 
 | final_psop        | object \| null   | Final PSOP snapshot with task statuses at completion time                                     |
 | events            | array[object]    | Agent interaction event records (`agent_request` / `agent_response` events)                   |
 | error             | string \| null   | Error information when execution fails                                                        |
+| error_code        | string \| null   | Stable machine-readable code for a known failure, e.g. `LEGACY_CREDENTIAL_REVISION_EXPIRED`; `null` when the failure has no code or the record predates this field. Match on this instead of the `error` text |
 
 ---
 

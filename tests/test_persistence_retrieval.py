@@ -835,6 +835,19 @@ def test_update_psop_returns_false_when_psop_missing(tmp_path):
     assert storage.update_psop(psop) is False
 
 
+def test_list_execution_records_includes_error_code(tmp_path):
+    storage = WorkflowStorage(storage_dir=str(tmp_path))
+    from orchestrate.core.model.execution_record import ExecutionRecord
+
+    storage.save_execution_record(ExecutionRecord(
+        execution_id="coded", psop_id="p1", status="failed",
+        error="LEGACY_CREDENTIAL_REVISION_EXPIRED: ...", error_code="LEGACY_CREDENTIAL_REVISION_EXPIRED"))
+    storage.save_execution_record(ExecutionRecord(execution_id="plain", psop_id="p2", status="failed", error="boom"))
+
+    codes = {record["execution_id"]: record["error_code"] for record in storage.list_execution_records()}
+    assert codes == {"coded": "LEGACY_CREDENTIAL_REVISION_EXPIRED", "plain": None}
+
+
 def test_list_execution_records_tolerates_vanished_or_corrupt_files(tmp_path):
     storage = WorkflowStorage(storage_dir=str(tmp_path))
     from orchestrate.core.model.execution_record import ExecutionRecord

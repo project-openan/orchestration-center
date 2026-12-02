@@ -25,6 +25,7 @@ from uuid import uuid4
 from loguru import logger
 from pydantic import ValidationError
 from common.util.config_util import get_conf
+from orchestrate.core.error_codes import error_code_of
 from orchestrate.core.model.psop import PSOP
 from orchestrate.sandbox.i18n import translate
 from orchestrate.sandbox.models import SandboxRunReport, StubScenario, StubTemplate
@@ -183,7 +184,8 @@ class SandboxService:
                     f"Sandbox verification exceeded {self._run_timeout_seconds:g} seconds")
             except Exception as exc:
                 status = "failed"
-                report = self._failure_report(verification_id, psop, scenario, lang, str(exc))
+                report = self._failure_report(verification_id, psop, scenario, lang, str(exc),
+                                              error_code=error_code_of(exc))
             finally:
                 watcher.cancel()
                 with suppress(asyncio.CancelledError):
@@ -264,6 +266,7 @@ class SandboxService:
         scenario: StubScenario,
         lang: str,
         error: str,
+        error_code: str | None = None,
     ) -> SandboxRunReport:
         return SandboxRunReport(
             verification_id=verification_id,
@@ -272,6 +275,7 @@ class SandboxService:
             scenario=scenario,
             verdict=SandboxCheckStatus.FAIL,
             error=error,
+            error_code=error_code,
             risks=[translate(lang, "report.risk_service_failed")],
             suggestions=[translate(lang, "report.suggestion_check_log")],
         )

@@ -25,6 +25,7 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from common.util.config_util import get_conf
+from orchestrate.core.error_codes import error_code_of
 from orchestrate.core.model.psop import PSOP
 from orchestrate.persistence import current_context
 from orchestrate.persistence.errors import StorageError
@@ -168,6 +169,7 @@ class RunCoordinator:
             final_psop=psop or None,
             events=result.get("events", []),
             error=job.get("error"),
+            error_code=job.get("error_code"),
         )
         for key in (
             "catalog_version",
@@ -198,11 +200,11 @@ class RunCoordinator:
                 self._save_history(job)
             return job
 
-    def _finish(self, job_id, fence, status, result, error, terminal_event=None):
+    def _finish(self, job_id, fence, status, result, error, terminal_event=None, error_code=None):
         with self.repo.documents.transaction():
             if terminal_event is not None:
                 self.repo.append(job_id, self.owner, fence, terminal_event)
-            job = self.repo.finish(job_id, self.owner, fence, status, result, error)
+            job = self.repo.finish(job_id, self.owner, fence, status, result, error, error_code)
             self._save_history(job)
             return job
 
@@ -211,6 +213,7 @@ class RunCoordinator:
         sent = False
         terminal = None
         terminal_error = None
+        terminal_error_code = None
         collected = []
         final_psop = job["request"].get("psop")
         resolution = None
@@ -324,6 +327,7 @@ class RunCoordinator:
         except Exception as exc:
             terminal = "reconciliation_required" if sent else "failed"
             terminal_error = str(exc)
+            terminal_error_code = error_code_of(exc)
         finally:
             watchdog.cancel()
             with suppress(asyncio.CancelledError):
@@ -338,7 +342,8 @@ class RunCoordinator:
                 "events": collected,
             }
             try:
-                await asyncio.to_thread(self._finish, job_id, fence, terminal, result, terminal_error, terminal_event)
+                await asyncio.to_thread(self._finish, job_id, fence, terminal, result, terminal_error, terminal_event,
+                                        terminal_error_code)
             except LeaseLost:
                 # Another instance observes the expired owner and records unknown.
                 pass

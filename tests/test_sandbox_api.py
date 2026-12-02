@@ -985,8 +985,36 @@ async def test_service_rejects_revoked_identity_before_running(monkeypatch, tmp_
     stored = store.load_report(verification_id)
     assert stored["status"] == "failed"
     assert "no longer permitted" in stored["report"]["error"]
+    assert stored["report"]["error_code"] is None  # a failure without a declared code
     job = store.documents.get("run_jobs", verification_id)
     assert job["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_service_reports_the_error_code_of_an_expired_legacy_identity(monkeypatch, tmp_path):
+    """A sandbox run submitted before the #206 upgrade fails with the stable code (#230)."""
+    from orchestrate.server.credential_revision import LEGACY_EXPIRED_CODE, LegacyCredentialRevisionExpired
+
+    store = SandboxStore(tmp_path)
+
+    async def failing_run_sandbox(*args, **kwargs):
+        raise AssertionError("run_sandbox must not run after the legacy window")
+
+    def expired(identity, created_at=None):
+        raise LegacyCredentialRevisionExpired()
+
+    monkeypatch.setattr("orchestrate.sandbox.service.run_sandbox", failing_run_sandbox)
+    monkeypatch.setattr("orchestrate.server.durable_api.validate_frozen_identity", expired)
+    service = SandboxService(lambda **kwargs: None, store)
+    verification_id = await service.start(_psop(), [], identity={"sub": "admin"})
+
+    await service.wait(verification_id)
+
+    stored = store.load_report(verification_id)
+    assert stored["status"] == "failed"
+    assert stored["report"]["error"].startswith(LEGACY_EXPIRED_CODE + ":")
+    assert stored["report"]["error_code"] == LEGACY_EXPIRED_CODE
+    assert service.report(verification_id)["report"]["error_code"] == LEGACY_EXPIRED_CODE
 
 
 @pytest.mark.asyncio

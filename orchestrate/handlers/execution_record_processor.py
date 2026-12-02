@@ -75,6 +75,7 @@ def db_list_execution_records():
                 "status": row[5],
                 "step_count": row[6],
                 "error": None,
+                "error_code": None,
             }
             # Legacy rows may omit the nullable snapshot; their scalar summary
             # is still usable. A present but invalid snapshot is corruption.
@@ -82,6 +83,7 @@ def db_list_execution_records():
                 try:
                     content = json.loads(row[7])
                     summary["error"] = content.get("error")
+                    summary["error_code"] = content.get("error_code")
                     # The immutable snapshot retains the original offset even
                     # for legacy PostgreSQL rows written in a session timezone.
                     # Prefer it over the ambiguous timestamp scalar when present.
