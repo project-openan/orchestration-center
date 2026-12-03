@@ -72,3 +72,17 @@ addopts = "--basetemp=.pytest-tmp"
  disallow_untyped_defs = false
  check_untyped_defs = true
  ignore_missing_imports = true
+
+# Line coverage gate: the five product packages must stay at or above 95
+# percent (enforced by CI on `coverage report`). The gate is on line coverage,
+# as in registry-center; test code stays out of the denominator.
+[tool.coverage.run]
+branch = false
+source = ["common", "database", "host_agent", "orchestrate", "samples"]
+omit = ["*/tests/*", "*/test_*.py", "*/conftest.py"]
+
+[tool.coverage.report]
+fail_under = 95
+show_missing = true
+skip_empty = true
+exclude_lines = ["pragma: no cover", "if __name__ == .__main__.:"]
