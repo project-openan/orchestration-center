@@ -515,6 +515,7 @@ def test_psop_update_shaping_applies_known_and_unknown_statuses():
     engine = OrchestrationEngine.__new__(OrchestrationEngine)
     psop = PSOP.model_validate({
         "id": "plain-flow", "name": "Plain Flow",
+        "created_at": "2026-01-01T00:00:00Z",
         "steps": [{"name": "s1", "subtasks": [
             {"agent": "Host Agent", "description": "diagnose", "skill": "diagnose"},
         ]}],
@@ -525,6 +526,9 @@ def test_psop_update_shaping_applies_known_and_unknown_statuses():
         psop,
     ))
     assert running[0]["type"] == "psop_update"
+    persisted = json.loads(json.dumps(running[0]))["data"]["psop"]
+    assert persisted["created_at"] == "2026-01-01T00:00:00Z"
+    assert persisted["steps"][0]["subtasks"][0]["status"] == "running"
     assert psop.steps[0].subtasks[0].status.value == "running"
     assert running[1]["data"]["step"] == "s1"
 
