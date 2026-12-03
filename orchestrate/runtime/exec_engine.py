@@ -401,5 +401,5 @@ class OrchestrationEngine:
                 if 0 <= subtask_index < len(s.subtasks):
                     s.subtasks[subtask_index].status = status
                 break
-        yield {"type": "psop_update", "data": {"psop": psop_model.model_dump()}, "timestamp": time.time()}
+        yield {"type": "psop_update", "data": {"psop": psop_model.model_dump(mode="json")}, "timestamp": time.time()}
         yield event
