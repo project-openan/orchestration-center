@@ -16,11 +16,23 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install dependencies
-        run: pip install -r requirements.txt
-      - name: Run unit tests
-        run: pytest tests/ -v --tb=short
+        run: pip install -r requirements.txt coverage
+      # Scope and the 95% fail_under live in pyproject.toml, so
+      # `coverage report` enforces the same gate locally.
+      - name: Run unit tests with coverage gate
+        run: |
+          coverage run -m pytest tests/ -v --tb=short
+          coverage report
+          coverage html
         env:
           PYTHONPATH: .
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-html
+          path: htmlcov
+          if-no-files-found: ignore
 
   mysql-integration:
     runs-on: ubuntu-latest
