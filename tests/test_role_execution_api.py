@@ -8,7 +8,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import HTTPException
@@ -108,14 +108,17 @@ def stored_psop(monkeypatch):
 
 @pytest.fixture
 def cards(monkeypatch):
+    from google.protobuf.json_format import MessageToDict
     from samples.role_pilot.technical_server import pilot_card
 
-    monkeypatch.setattr("orchestrate.server.role_execution_api.get_agent_cards",
-                        lambda: _async_done([pilot_card("a", 1)]))
+    card = pilot_card("a", 1)
+    raw = [{"name": "unrelated", "capabilities": "invalid protobuf"}, MessageToDict(card)]
+    monkeypatch.setattr("orchestrate.server.role_execution_api.get_raw_agent_cards",
+                        lambda: _async_done(raw))
     # The legacy GET /execute route resolves its own imported symbol.
-    monkeypatch.setattr("orchestrate.server.frontend_support_server.get_agent_cards",
-                        lambda: _async_done([pilot_card("a", 1)]))
-    return [pilot_card("a", 1)]
+    monkeypatch.setattr("orchestrate.server.frontend_support_server.get_raw_agent_cards",
+                        lambda: _async_done(raw))
+    return [card]
 
 
 def _async_done(cards):
@@ -129,6 +132,32 @@ def _async_done(cards):
 def client(account_session):
     with TestClient(app, headers=account_session) as test_client:
         yield test_client
+
+
+def test_cluster_role_execute_submits_and_resumes_before_loading_cards(client, stored_psop, cards, monkeypatch):
+    from fastapi.responses import Response
+    from orchestrate.server import durable_api, role_execution_api
+
+    monkeypatch.setattr("common.util.config_util.get_conf", lambda: {"deployment_mode": "cluster"})
+    submitted = AsyncMock(return_value={"job_id": "existing-run"})
+    stream = AsyncMock(side_effect=lambda *args: Response("execution-events"))
+    monkeypatch.setattr(durable_api, "submit_execution", submitted)
+    monkeypatch.setattr(durable_api, "durable_event_response", stream)
+    payload = {"psop_id": stored_psop.id, "scope": "t/city-a/b", "confirm_fingerprint": "a" * 64}
+    endpoint = f"{BASE}/role-execution/execute"
+
+    response = client.post(endpoint, headers={"Idempotency-Key": "request-1"}, json=payload)
+    assert response.status_code == 200
+    assert submitted.await_args.kwargs["idempotency_key"] == "request-1"
+    assert submitted.await_args.kwargs["agent_cards"][0]["name"] == "unrelated"
+
+    registry = AsyncMock(side_effect=AssertionError("resume must not read the registry"))
+    monkeypatch.setattr(role_execution_api, "get_raw_agent_cards", registry)
+    response = client.post(endpoint, headers={"Last-Event-ID": "existing-run:3"}, json=payload)
+    assert response.status_code == 200
+    assert stream.await_args.args[1:] == ("existing-run", 3)
+    assert submitted.await_count == 1
+    registry.assert_not_awaited()
 
 
 def test_preview_returns_contract_shape(client, stored_psop, cards, resolution_inputs):
@@ -377,7 +406,7 @@ def test_preview_tolerates_empty_registry_404(client, stored_psop, monkeypatch,
     async def _raise_404():
         raise HTTPException(status_code=404, detail="registry not found")
 
-    monkeypatch.setattr("orchestrate.server.role_execution_api.get_agent_cards", _raise_404)
+    monkeypatch.setattr("orchestrate.server.role_execution_api.get_raw_agent_cards", _raise_404)
     response = client.post(f"{BASE}/role-execution/preview",
                             json={"psop_id": stored_psop.id, "scope": "t/city-a/b"})
     assert response.status_code == 200

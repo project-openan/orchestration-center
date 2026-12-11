@@ -19,6 +19,8 @@ from uuid import uuid4
 
 from loguru import logger
 from pydantic import BaseModel, Field, PrivateAttr
+from workflow_engine import A2ATransport
+from workflow_engine.client.agentcard_normalizer import agent_card_name
 
 from host_agent.role_contract import auth_declaration_complete, interface_url_admissible
 from orchestrate.core.model.instance_binding import (
@@ -338,6 +340,27 @@ def assemble_resolution_inputs(psop: PSOP, request: ResolutionRequest | None, ag
             "RESOLUTION_INPUT_INVALID", "instance registry cannot be loaded"
         ) from error
     context, policy = build_context_and_policy(request)
+    if any(isinstance(card, dict) for card in agent_cards):
+        required = {
+            (task.agent, task.role_version, task.skill)
+            for step in psop.steps for task in step.subtasks
+            if task.binding == "role"
+        }
+        names = {
+            instance.agent_name for instance in registry.instances
+            if instance.instance_id in context.authorized_instance_ids
+            and instance.enabled and instance.technical_status == "passed"
+            and any(scope.covers(context.scope) for scope in instance.scopes)
+            and any((skill.role_id, skill.role_version, skill.skill_id) in required
+                    for skill in instance.skills)
+        }
+        try:
+            agent_cards = A2ATransport.validate_agent_cards(
+                [card for card in agent_cards if agent_card_name(card) in names],
+                infer_security_requirements=True,
+            )
+        except (TypeError, ValueError) as exc:
+            raise ResolutionError("REGISTRY_CARD_INVALID", str(exc)) from exc
     cards_by_identity = _cards_by_identity(agent_cards)
     observations = project_observations(registry, agent_cards, cards_by_identity)
     return ResolutionInputs(

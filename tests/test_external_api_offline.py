@@ -356,7 +356,7 @@ class TestExecuteWorkflow:
     def test_execute_success(self, client):
         mock_sse = MagicMock()
         mock_sse.media_type = "text/event-stream"
-        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as mock_cards, \
+        with patch("orchestrate.server.external_api.get_raw_agent_cards", new_callable=AsyncMock) as mock_cards, \
              patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as mock_dispatch:
             mock_cards.return_value = [MagicMock()]
             mock_dispatch.return_value = mock_sse
@@ -370,7 +370,7 @@ class TestExecuteWorkflow:
 
     def test_execute_no_agents(self, client):
         from fastapi import HTTPException
-        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as mock_cards:
+        with patch("orchestrate.server.external_api.get_raw_agent_cards", new_callable=AsyncMock) as mock_cards:
             mock_cards.side_effect = HTTPException(status_code=404, detail="No agents")
             resp = client.post(
                 "/api/v1/orchestrate/execute",
@@ -390,7 +390,7 @@ class TestExecutePsopById:
         mock_sse = MagicMock()
         mock_sse.media_type = "text/event-stream"
         with patch("orchestrate.server.external_api.SharedHandlers") as mock_shared, \
-             patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as mock_cards, \
+             patch("orchestrate.server.external_api.get_raw_agent_cards", new_callable=AsyncMock) as mock_cards, \
              patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as mock_dispatch:
             mock_retrieval = MagicMock()
             mock_retrieval.get_psop_by_id.return_value = mock_psop
@@ -747,7 +747,7 @@ class TestStorageErrorMapping:
         assert resp.json()["detail"] == "Storage backend unavailable"
 
     def test_execute_storage_outage_maps_to_503(self, client):
-        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards, \
+        with patch("orchestrate.server.external_api.get_raw_agent_cards", new_callable=AsyncMock) as cards, \
              patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as dispatch:
             cards.return_value = []
             dispatch.side_effect = StorageUnavailableError("db down")
@@ -756,7 +756,7 @@ class TestStorageErrorMapping:
         assert resp.json()["detail"] == "Storage backend unavailable"
 
     def test_execute_unexpected_failure_maps_to_500(self, client):
-        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards, \
+        with patch("orchestrate.server.external_api.get_raw_agent_cards", new_callable=AsyncMock) as cards, \
              patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as dispatch:
             cards.return_value = []
             dispatch.side_effect = RuntimeError("boom")
@@ -765,7 +765,7 @@ class TestStorageErrorMapping:
         assert "Workflow execution failed" in resp.json()["detail"]
 
     def test_execute_by_id_storage_outage_maps_to_503(self, client):
-        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards, \
+        with patch("orchestrate.server.external_api.get_raw_agent_cards", new_callable=AsyncMock) as cards, \
              patch("orchestrate.server.external_api.SharedHandlers") as mock_shared, \
              patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as dispatch:
             cards.return_value = []
@@ -778,7 +778,7 @@ class TestStorageErrorMapping:
         assert resp.json()["detail"] == "Storage backend unavailable"
 
     def test_execute_by_id_unexpected_failure_maps_to_500(self, client):
-        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards, \
+        with patch("orchestrate.server.external_api.get_raw_agent_cards", new_callable=AsyncMock) as cards, \
              patch("orchestrate.server.external_api.SharedHandlers") as mock_shared, \
              patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as dispatch:
             cards.return_value = []
@@ -794,7 +794,7 @@ class TestStorageErrorMapping:
 class TestBusySlotRejection:
     def test_execute_503_when_slot_is_busy(self, client, monkeypatch):
         monkeypatch.setattr("orchestrate.server.external_api.execute_semaphore", anyio.Semaphore(0))
-        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards:
+        with patch("orchestrate.server.external_api.get_raw_agent_cards", new_callable=AsyncMock) as cards:
             cards.return_value = []
             resp = client.post("/api/v1/orchestrate/execute", json={"task": "do it"})
         assert resp.status_code == 503
@@ -802,7 +802,7 @@ class TestBusySlotRejection:
 
     def test_execute_by_id_503_when_slot_is_busy(self, client, monkeypatch):
         monkeypatch.setattr("orchestrate.server.external_api.execute_semaphore", anyio.Semaphore(0))
-        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as cards, \
+        with patch("orchestrate.server.external_api.get_raw_agent_cards", new_callable=AsyncMock) as cards, \
              patch("orchestrate.server.external_api.SharedHandlers") as mock_shared:
             cards.return_value = []
             mock_retrieval = MagicMock()
@@ -1145,7 +1145,7 @@ class TestExecutePsopByIdRoleResolution:
             "orchestrate.runtime.instance_projection.configured_registry_path",
             lambda: _role_registry_file(tmp_path) if registry else None)
         with patch("orchestrate.server.external_api.SharedHandlers") as mock_shared, \
-             patch("orchestrate.server.external_api.get_agent_cards",
+             patch("orchestrate.server.external_api.get_raw_agent_cards",
                    new_callable=AsyncMock) as mock_cards:
             mock_retrieval = MagicMock()
             mock_retrieval.get_psop_by_id.return_value = _pilot_role_psop()
@@ -1188,7 +1188,7 @@ class TestExecuteAutoRoleResolution:
     def test_body_fields_pass_through_as_resolution_request(self, client):
         mock_sse = MagicMock()
         mock_sse.media_type = "text/event-stream"
-        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as mock_cards, \
+        with patch("orchestrate.server.external_api.get_raw_agent_cards", new_callable=AsyncMock) as mock_cards, \
              patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as mock_dispatch:
             mock_cards.return_value = [MagicMock()]
             mock_dispatch.return_value = mock_sse
@@ -1210,7 +1210,7 @@ class TestExecuteAutoRoleResolution:
     def test_body_without_resolution_fields_defaults_to_empty_request(self, client):
         mock_sse = MagicMock()
         mock_sse.media_type = "text/event-stream"
-        with patch("orchestrate.server.external_api.get_agent_cards", new_callable=AsyncMock) as mock_cards, \
+        with patch("orchestrate.server.external_api.get_raw_agent_cards", new_callable=AsyncMock) as mock_cards, \
              patch("orchestrate.server.external_api.dispatch_intent_sse", new_callable=AsyncMock) as mock_dispatch:
             mock_cards.return_value = [MagicMock()]
             mock_dispatch.return_value = mock_sse

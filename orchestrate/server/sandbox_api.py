@@ -24,16 +24,18 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from loguru import logger
 from pydantic import BaseModel, Field
+from workflow_engine import A2ATransport
+from workflow_engine.client.agentcard_normalizer import agent_card_name
 
 from common.util.config_util import get_conf
-from orchestrate.core.model.psop import PSOP
+from orchestrate.core.model.psop import PSOP, StepType
 from orchestrate.sandbox.control_point import SandboxControlPoint
 from orchestrate.sandbox.models import StubScenario
 from orchestrate.sandbox.service import SandboxService
 from orchestrate.sandbox.store import SandboxStore
 from orchestrate.sandbox.validation import ROLE_SANDBOX_NOT_SUPPORTED, require_instance_workflow
 from orchestrate.server.middleware import RateLimiter
-from orchestrate.server.response_utils import created, get_agent_cards, ok
+from orchestrate.server.response_utils import created, get_raw_agent_cards, ok
 from orchestrate.core.shared_handlers import SharedHandlers
 from orchestrate.server.durable_api import principal_for_request, _identity_snapshot
 from orchestrate.persistence.errors import StorageError
@@ -88,7 +90,16 @@ async def start_sandbox_run(
             templates = sandbox_service.validate_templates(body.templates)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        agent_cards = await get_agent_cards()
+        names = {task.agent for step in psop.steps if step.type != StepType.SELF_LOOP
+                 for task in step.subtasks if task.agent}
+        raw_cards = await get_raw_agent_cards() if names else []
+        try:
+            agent_cards = A2ATransport.validate_agent_cards(
+                [card for card in raw_cards if agent_card_name(card) in names],
+                infer_security_requirements=True,
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         verification_id = await sandbox_service.start(
             psop,
             agent_cards,

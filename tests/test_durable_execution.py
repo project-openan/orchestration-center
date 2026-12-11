@@ -372,7 +372,7 @@ def durable_api_client(monkeypatch, tmp_path, *, conf=None, identity="user", pso
     async def stub_cards():
         return [AgentCard(name="Host")]
 
-    monkeypatch.setattr(durable_api, "get_agent_cards", stub_cards)
+    monkeypatch.setattr(durable_api, "get_raw_agent_cards", stub_cards)
 
     app = FastAPI()
     app.include_router(run_router, prefix=prefix)

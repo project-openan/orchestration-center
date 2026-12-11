@@ -39,6 +39,7 @@ from a2a.types import Part
 from loguru import logger
 from pydantic import ValidationError
 from workflow_engine import A2ATransport, MessageContent, WorkflowEngineClient
+from workflow_engine.client.agentcard_normalizer import agent_card_name
 
 from host_agent.dispatch_proof import PSOP_REVISION_KEY, write_center_dispatch_proof
 from host_agent.dispatch_auth import PROOF_KEY, DispatchValidationError, sign_dispatch
@@ -131,13 +132,22 @@ class OrchestrationEngine:
         if not name:
             return None
         organization = self._target_organization if target_agent is None else None
-        matches = [
-            card for card in self._agent_cards
-            if card.name == name and (
-                organization is None
-                or card.provider.organization == organization
-            )
-        ]
+        matches = []
+        for card in self._agent_cards:
+            if agent_card_name(card) != name:
+                continue
+            if organization is not None:
+                provider = card.get("provider") if isinstance(card, dict) else getattr(card, "provider", None)
+                org = provider.get("organization") if isinstance(provider, dict) else getattr(provider, "organization", None)
+                if org != organization:
+                    continue
+            matches.append(card)
+        if any(isinstance(card, dict) for card in matches):
+            try:
+                matches = A2ATransport.validate_agent_cards(matches, infer_security_requirements=True)
+            except (TypeError, ValueError) as exc:
+                code = "HOST_AGENT_AMBIGUOUS" if len(matches) > 1 else "HOST_AGENT_CARD_INVALID"
+                raise ResolutionError(code, str(exc)) from exc
         if len(matches) > 1:
             raise ResolutionError(
                 "HOST_AGENT_AMBIGUOUS",

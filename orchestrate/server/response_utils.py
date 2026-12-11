@@ -35,14 +35,16 @@ def created(data: Any = None, message: str = "created") -> dict:
 def error(code: int, message: str, data: Any = None) -> dict:
     return {"code": code, "message": message, "status": "error", "data": data}
 
-async def get_agent_cards() -> List[AgentCard]:
+async def get_raw_agent_cards() -> list:
     factory = AgentRegistryClientFactory()
     client = factory.create_from_env()
     try:
         raw = await client.list_exact()
+        if not isinstance(raw, list):
+            raise ValueError("Registry AgentCard catalogue must be a list")
         if not raw:
             raise HTTPException(status_code=404, detail="No available agents found")
-        return [Parse(json.dumps(_normalize_agent_dict(agent)), AgentCard()) for agent in raw]
+        return raw
     except HTTPException:
         raise
     except Exception as e:
@@ -50,3 +52,12 @@ async def get_agent_cards() -> List[AgentCard]:
         raise HTTPException(status_code=503, detail="Agent registry unavailable") from e
     finally:
         await client.close()
+
+
+async def get_agent_cards() -> List[AgentCard]:
+    raw = await get_raw_agent_cards()
+    try:
+        return [Parse(json.dumps(_normalize_agent_dict(agent)), AgentCard()) for agent in raw]
+    except Exception as e:
+        logger.error(f"Failed to decode registry agent cards: {e}")
+        raise HTTPException(status_code=503, detail="Agent registry unavailable") from e

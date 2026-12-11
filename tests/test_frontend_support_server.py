@@ -68,7 +68,8 @@ def mock_retrieval():
 @pytest.fixture
 def mock_agent_lib():
     """Mock AgentRegistryClient (used internally by get_agent_cards)"""
-    with patch('orchestrate.server.frontend_support_server.get_agent_cards', return_value=[]) as mock:
+    with patch('orchestrate.server.frontend_support_server.get_agent_cards', return_value=[]) as mock, \
+         patch('orchestrate.server.frontend_support_server.get_raw_agent_cards', new=mock):
         yield mock
 
 
@@ -787,7 +788,7 @@ class TestExecuteRoleResolution:
         monkeypatch.setattr(
             "orchestrate.runtime.instance_projection.configured_registry_path",
             lambda: _role_registry_file(tmp_path) if registry else None)
-        with patch("orchestrate.server.frontend_support_server.get_agent_cards",
+        with patch("orchestrate.server.frontend_support_server.get_raw_agent_cards",
                    new_callable=AsyncMock) as mock_cards:
             mock_cards.return_value = _pilot_cards()
             query = {"psop_id": "wf-role-pilot"}

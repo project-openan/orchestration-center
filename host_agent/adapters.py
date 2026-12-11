@@ -40,7 +40,7 @@ class RegistryAgentCardProvider:
 
     async def load(self) -> list[Any]:
         registry = RegistryClient(self._registry_url, ssl_verify=self._ssl_verify)
-        return await registry.fetch_agent_cards()
+        return await registry.fetch_raw_agent_cards()
 
 
 class DefaultEngineClientFactory:
