@@ -17,20 +17,21 @@ async def test_sample_registry_provider_uses_configured_token_and_closes(monkeyp
         'agent_registry.token_env': 'SYNTHETIC_REGISTRY_TOKEN', 'ssl_verify': True,
     })
     requests = []
+    registry_cards = [
+        {'name': 'Synthetic Worker', 'version': '1.0', 'skills': [], 'supportedInterfaces': []},
+        {'name': 'Unrelated Worker', 'capabilities': 'not a protobuf message'},
+    ]
 
     def respond(request):
         requests.append(request)
         assert request.headers['Authorization'] == 'Bearer synthetic-registry-token'
-        return httpx.Response(200, json={'agentCards': [{
-            'name': 'Synthetic Worker', 'version': '1.0',
-            'skills': [], 'supportedInterfaces': [],
-        }]})
+        return httpx.Response(200, json={'agentCards': registry_cards})
 
     client = provider._factory.create_client(base_url=provider._url)
     client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond), headers=client.headers)
     monkeypatch.setattr(provider._factory, 'create_client', lambda **_: client)
     cards = await provider.load()
-    assert [card.name for card in cards] == ['Synthetic Worker']
+    assert cards == registry_cards
     assert requests[0].url.path == '/rest/v1/registry-center/agent-cards'
     assert client._client is None
 
