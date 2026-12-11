@@ -61,8 +61,8 @@ def relay(monkeypatch, sample_psop_dict):
     cards = AsyncMock(return_value=[host])
     storage = SimpleNamespace(handle=records.append)
     monkeypatch.setattr(SharedHandlers, "retrieval", lambda: retrieval)
-    monkeypatch.setattr(external_api, "get_agent_cards", cards)
-    monkeypatch.setattr(frontend_support_server, "get_agent_cards", cards)
+    monkeypatch.setattr(external_api, "get_raw_agent_cards", cards)
+    monkeypatch.setattr(frontend_support_server, "get_raw_agent_cards", cards)
     monkeypatch.setattr(OrchestrationEngine, "_get_engine_client", lambda self, target=None: client)
     monkeypatch.setattr("common.util.config_util.get_conf", lambda: {})
     monkeypatch.delenv("ORCH_AGENT_CREDENTIALS_FILE", raising=False)
@@ -74,6 +74,36 @@ def relay(monkeypatch, sample_psop_dict):
 async def collect(response):
     frames = [frame async for frame in response.body_iterator]
     return [json.loads(frame.removeprefix("data: ")) for frame in frames if frame.startswith("data: ")]
+
+
+@pytest.mark.asyncio
+async def test_intent_route_lets_registry_cards_remain_raw_until_target_is_known(relay, monkeypatch):
+    from orchestrate.server import response_utils
+
+    relay.other.workflow_host = "Selected Host"
+    raw_cards = [
+        {"name": "Host Agent", "capabilities": "unparseable unrelated card"},
+        {"name": "Selected Host", "capabilities": {}, "supportedInterfaces": [
+            {"url": "https://selected.example/a2a", "protocolBinding": "HTTP+JSON"},
+        ]},
+    ]
+    registry = SimpleNamespace(list_exact=AsyncMock(return_value=raw_cards), close=AsyncMock())
+    monkeypatch.setattr(response_utils, "AgentRegistryClientFactory",
+                        lambda: SimpleNamespace(create_from_env=lambda: registry))
+    monkeypatch.setattr(external_api, "get_raw_agent_cards", response_utils.get_raw_agent_cards)
+
+    def relay_to_selected(engine, target):
+        assert engine._find_target_card(target).name == "Selected Host"
+        return relay.client
+
+    monkeypatch.setattr(OrchestrationEngine, "_get_engine_client", relay_to_selected)
+    response = await external_api.execute_workflow(
+        MagicMock(), external_api.ExecuteRequest(task="select by intent"), target_agent="Host Agent",
+    )
+    events = await collect(response)
+    assert events[-1]["type"] == "complete"
+    assert relay.sent[0][0] == "Selected Host"
+    registry.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio

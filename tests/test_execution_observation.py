@@ -582,6 +582,94 @@ async def test_real_python_runner_posts_parallel_runs(observation, tmp_path):
             await asyncio.to_thread(thread.join, 5)
 
 
+def test_restart_replays_durable_events_after_delivery_and_shutdown_timeouts(observation, tmp_path):
+    import asyncio
+    from contextlib import closing
+    import socket
+    import subprocess
+    import sys
+    from threading import Event, Thread
+
+    from starlette.responses import JSONResponse
+    import uvicorn
+    from workflow_engine import ExecutionReporter, Workflow
+    from workflow_engine.observation.spool import SpoolInUseError
+
+    _, store, version, _ = observation
+    committed, release, restarting = Event(), Event(), Event()
+    original_acks, replay_acks = [], []
+
+    async def relay(scope, receive, send):
+        response = []
+
+        async def collect(message):
+            response.append(message)
+
+        await app(scope, receive, collect)
+        body = json.loads(b"".join(event.get("body", b"") for event in response))
+        assert response[0]["status"] == 200, body
+        if restarting.is_set():
+            replay_acks.append(body)
+            for message in response:
+                await send(message)
+        else:
+            original_acks.append(body)
+            committed.set()
+            assert await asyncio.to_thread(release.wait, 8)
+            # The center already committed the batch but the reporter cannot confirm it.
+            await JSONResponse({}, status_code=503)(scope, receive, send)
+
+    execution_id = str(uuid4())
+    spool = tmp_path / "spool"
+    with closing(socket.socket()) as server_socket:
+        server_socket.bind(("127.0.0.1", 0))
+        server_socket.listen()
+        server = uvicorn.Server(uvicorn.Config(relay, log_level="error", lifespan="off"))
+        thread = Thread(target=server.run, kwargs={"sockets": [server_socket]}, daemon=True)
+        thread.start()
+        endpoint = f"http://127.0.0.1:{server_socket.getsockname()[1]}/api/v1/execution-events"
+        reporter = ExecutionReporter(endpoint, TOKEN, SOURCE, spool)
+        try:
+            try:
+                run = reporter.begin(Workflow.from_dict(version), execution_id)
+                run.finish("succeeded")
+                assert committed.wait(5)
+                assert not reporter.close(persist_timeout=2, delivery_timeout=0.02, shutdown_timeout=0.02)
+                assert reporter.wait_persisted(0)
+                assert not reporter.wait_closed(0)
+                with pytest.raises(SpoolInUseError):
+                    ExecutionReporter(endpoint, TOKEN, SOURCE, spool)
+            finally:
+                release.set()
+                reporter.close(timeout=0)
+                assert reporter.wait_closed(5)
+
+            assert len(list(spool.glob("*/*/*.json"))) == 2
+            restarting.set()
+            result = subprocess.run([sys.executable, "-c", """
+import sys
+from workflow_engine import ExecutionReporter
+
+reporter = ExecutionReporter(*sys.argv[1:5])
+try:
+    assert reporter.await_delivery(sys.argv[5], 5)
+finally:
+    assert reporter.close()
+    assert reporter.wait_closed(0)
+""", endpoint, TOKEN, SOURCE, str(spool), execution_id],
+                capture_output=True, text=True, timeout=12)
+            assert result.returncode == 0, result.stderr
+            assert sum(ack["duplicates"] for ack in replay_acks) == sum(
+                ack["accepted"] for ack in original_acks
+            )
+            assert len(store.list_runs()) == 1
+            assert store.detail(execution_id)["event_coverage"] == "complete"
+            assert not list(spool.glob("*/*/*.json"))
+        finally:
+            server.should_exit = True
+            thread.join(5)
+
+
 # ===========================================================================
 # Ingest contract completion: transport, authentication, envelope/data
 # validation, and stream replay fallbacks that the happy-path tests skip.

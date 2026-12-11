@@ -19,8 +19,8 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from google.protobuf.json_format import MessageToDict, ParseDict
-from a2a.types import AgentCard
+from google.protobuf.json_format import MessageToDict
+from google.protobuf.message import Message as ProtobufMessage
 from loguru import logger
 from pydantic import BaseModel, Field
 
@@ -38,7 +38,7 @@ from orchestrate.runtime.instance_projection import (
     configured_execution_scope,
 )
 from orchestrate.server import credential_revision
-from orchestrate.server.response_utils import ok, get_agent_cards
+from orchestrate.server.response_utils import ok, get_raw_agent_cards
 from orchestrate.server.storage_error_response import storage_http_exception
 
 run_router = APIRouter()
@@ -250,7 +250,7 @@ class RunCoordinator:
             frozen_identity = spec.get("identity", {})
             if not await asyncio.to_thread(validate_frozen_identity, frozen_identity, job.get("created_at")):
                 raise ValueError("Submitting identity is no longer permitted to execute")
-            cards = [ParseDict(card, AgentCard()) for card in spec["agent_cards"]]
+            cards = spec["agent_cards"]
             if not cards:
                 raise ValueError("No agent cards available")
             request = ResolutionRequest.model_validate(spec["resolution_request"])
@@ -432,7 +432,8 @@ async def submit_execution(
         "target_agent": target_agent or conf.get("workflow_host_agent_name", "Host Agent"),
         "lang": lang or "zh",
         "psop": psop.model_dump(mode="json") if psop else None,
-        "agent_cards": [MessageToDict(card) for card in agent_cards],
+        "agent_cards": [MessageToDict(card) if isinstance(card, ProtobufMessage) else card
+                        for card in agent_cards],
         "resolution_request": resolution.model_dump(mode="json"),
         "verified_caller_id": resolution._verified_caller_id,
         "identity": identity,
@@ -453,7 +454,7 @@ async def submit_run(
             raise HTTPException(404, "Workflow not found")
         job = await submit_execution(
             request,
-            agent_cards=await get_agent_cards(),
+            agent_cards=await get_raw_agent_cards(),
             intent=body.intent,
             target_agent=body.target_agent,
             lang=body.lang,

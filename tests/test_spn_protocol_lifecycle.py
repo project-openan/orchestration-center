@@ -1562,11 +1562,17 @@ def _patch_live_engine(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_live_streaming_executor_streams_sdk_events_and_closes_engine(monkeypatch):
+    from workflow_engine import Workflow
+
     executor = _live_executor(monkeypatch)
     engine = _patch_live_engine(monkeypatch)
-    workflow = SimpleNamespace(name="直播保障流程", steps=[SimpleNamespace()])
+    workflow = Workflow.from_dict({"name": "直播保障流程", "steps": [
+        {"name": "diagnose", "subtasks": [{"agent": "worker"}]},
+    ]})
     monkeypatch.setattr(executor, "_load_psop", AsyncMock(return_value=workflow))
-    monkeypatch.setattr(executor, "_load_agent_cards", AsyncMock(return_value=["card-1"]))
+    worker = {"name": "worker", "capabilities": {}}
+    raw = [{"name": "unrelated", "capabilities": "not a protobuf message"}, worker]
+    monkeypatch.setattr(executor, "_load_agent_cards", AsyncMock(return_value=raw))
 
     sdk_events = [
         {"type": "start", "data": {"workflow": "直播保障流程"}},
@@ -1576,6 +1582,7 @@ async def test_live_streaming_executor_streams_sdk_events_and_closes_engine(monk
 
     async def fake_execute_psop(**kwargs):
         assert kwargs["psop"].name == "直播保障流程"
+        assert kwargs["agent_cards"] == [worker]
         assert kwargs["runtime_intent"] == "保障演唱会直播"
         for event in sdk_events:
             yield event
@@ -1605,9 +1612,11 @@ async def test_live_streaming_executor_streams_sdk_events_and_closes_engine(monk
 
 @pytest.mark.asyncio
 async def test_live_streaming_executor_searches_registry_when_psop_id_missing(monkeypatch):
+    from workflow_engine import Workflow
+
     executor = _live_executor(monkeypatch)
     engine = _patch_live_engine(monkeypatch)
-    workflow = SimpleNamespace(name="直播保障流程", steps=[SimpleNamespace()])
+    workflow = Workflow.from_dict({"name": "直播保障流程", "steps": []})
 
     async def fake_search_psop(url, intent, top_n, ssl_verify):
         assert intent == "保障演唱会直播"
@@ -1643,12 +1652,14 @@ async def test_live_streaming_executor_searches_registry_when_psop_id_missing(mo
 
 @pytest.mark.asyncio
 async def test_live_streaming_executor_reports_failure_and_closes_engine(monkeypatch):
+    from workflow_engine import Workflow
+
     executor = _live_executor(monkeypatch)
     engine = _patch_live_engine(monkeypatch)
     monkeypatch.setattr(
         executor,
         "_load_psop",
-        AsyncMock(return_value=SimpleNamespace(name="直播保障流程", steps=[])),
+        AsyncMock(return_value=Workflow.from_dict({"name": "直播保障流程", "steps": []})),
     )
     monkeypatch.setattr(executor, "_load_agent_cards", AsyncMock(return_value=[]))
 
@@ -1682,9 +1693,11 @@ async def test_live_streaming_executor_reports_failure_and_closes_engine(monkeyp
 
 @pytest.mark.asyncio
 async def test_live_streaming_executor_swallows_cancellation(monkeypatch):
+    from workflow_engine import Workflow
+
     executor = _live_executor(monkeypatch)
     engine = _patch_live_engine(monkeypatch)
-    monkeypatch.setattr(executor, "_load_psop", AsyncMock(return_value=SimpleNamespace()))
+    monkeypatch.setattr(executor, "_load_psop", AsyncMock(return_value=Workflow.from_dict({})))
     monkeypatch.setattr(executor, "_load_agent_cards", AsyncMock(return_value=[]))
 
     async def cancelled_psop(**kwargs):
@@ -1732,7 +1745,7 @@ async def test_live_streaming_psop_lookup_helpers(monkeypatch):
     workflow = await executor._load_psop("wf-live-1")
     assert workflow.name == "直播保障流程"
 
-    registry = SimpleNamespace(fetch_agent_cards=AsyncMock(return_value=["card-1"]))
+    registry = SimpleNamespace(fetch_raw_agent_cards=AsyncMock(return_value=["card-1"]))
     monkeypatch.setattr(
         "samples.agents.live_streaming_agent.RegistryClient",
         lambda url, ssl_verify: registry,
