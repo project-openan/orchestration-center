@@ -77,6 +77,34 @@ async def collect(response):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["workflow", "direct"])
+async def test_internal_cluster_resume_does_not_open_the_registry(relay, monkeypatch, endpoint):
+    from fastapi.responses import Response
+    from orchestrate.server import durable_api
+
+    monkeypatch.setattr("common.util.config_util.get_conf", lambda: {"deployment_mode": "cluster"})
+    registry = AsyncMock(side_effect=AssertionError("resume must not load agent cards"))
+    monkeypatch.setattr(frontend_support_server, "get_raw_agent_cards", registry)
+    resumed = Response("existing events")
+    stream = AsyncMock(return_value=resumed)
+    monkeypatch.setattr(durable_api, "durable_event_response", stream)
+    request = MagicMock()
+    request.headers = {"Last-Event-ID": "existing-run:3"}
+
+    if endpoint == "workflow":
+        reply = await frontend_support_server.execute_workflow(request=request, psop_id=relay.selected.id)
+    else:
+        reply = await frontend_support_server.dispatch_to_agent(
+            request=request, intent="resume workflow", agent_name="Host Agent",
+        )
+
+    assert reply is resumed
+    stream.assert_awaited_once_with(request, "existing-run", 3)
+    registry.assert_not_awaited()
+    relay.retrieval.get_psop_by_id.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_intent_route_lets_registry_cards_remain_raw_until_target_is_known(relay, monkeypatch):
     from orchestrate.server import response_utils
 
