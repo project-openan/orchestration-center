@@ -242,7 +242,7 @@ def test_sop_missing_field():
     resp = requests.post(f"{ORCHESTRATE_BASE}/api/v1/orchestrate/sop",
                          headers={**_AUTH_HEADERS, "Content-Type": "application/json"},
                          data="{}", timeout=TIMEOUT)
-    assert resp.status_code in (400, 422, 500), f"{label}: expected 400/422/500, got {resp.status_code}"
+    assert resp.status_code == 422, f"{label}: expected 422, got {resp.status_code}"
     _log("ok", f"{label}: status={resp.status_code}")
 
 # ── Test 4: POST /api/v1/orchestrate/sop (TXT/MD 文件上传 ─ 验证 Bug) ───────

@@ -96,26 +96,17 @@ class TestOrchestrateSop:
             mock_gen.generate_from_sop_text.assert_called_once()
             mock_handler.handle.assert_called_once()
 
-    def test_sop_missing_content_and_file(self, client):
-        """When JSON body lacks sop_content, model_validate raises
-        ValidationError which is caught as 500 (not 422, because the
-        endpoint does manual body parsing, not FastAPI dependency injection)."""
-        resp = client.post(
-            "/api/v1/orchestrate/sop",
-            headers={"content-type": "application/json"},
-            json={},
-        )
-        # The endpoint manually parses JSON body and catches ValidationError -> 500
-        assert resp.status_code == 500
-
-    def test_sop_empty_content(self, client):
-        resp = client.post(
-            "/api/v1/orchestrate/sop",
-            json={"sop_content": "   "},
-        )
-        # The body validates, sop_content="   " is non-empty by pydantic
-        # but the endpoint checks sop_text.strip() and raises 400
-        assert resp.status_code in (400, 500)
+    @pytest.mark.parametrize("body, expected", [
+        ({}, 422),
+        ({"sop_content": 123}, 422),
+        ({"sop_content": "Step", "name": "x" * 257}, 422),
+        ({"sop_content": ""}, 400),
+        ({"sop_content": "   "}, 400),
+    ])
+    def test_invalid_sop_is_a_client_error(self, client, body, expected):
+        response = client.post("/api/v1/orchestrate/sop", json=body)
+        assert response.status_code == expected
+        assert "validation error" not in response.text.lower()
 
     def test_sop_txt_file_upload(self, client):
         mock_psop = MagicMock()
