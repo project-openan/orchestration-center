@@ -348,6 +348,46 @@ async def test_plain_host_passes_only_referenced_worker_cards_to_the_sdk(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_step_failure_keeps_a2a_open_for_parallel_sibling_results(monkeypatch):
+    executor = _executor()
+    queue = _EventQueue()
+
+    async def load_cards():
+        return [SimpleNamespace(name="stub-agent")]
+
+    async def load_workflow(psop_id):
+        workflow = _workflow()
+        workflow.id = psop_id
+        return workflow
+
+    async def process_intent(intent):
+        return intent
+
+    async def run_sdk(**_kwargs):
+        yield {"type": "error", "data": {"step": "failed", "error_code": "workflow.step_failed"}}
+        yield {"type": "task_response", "data": {"step": "sibling", "status": "success"}}
+        yield {"type": "error", "data": {"error": "Step execution failed"}}
+
+    executor._workflow_repository.get = load_workflow
+    executor._engine_client_factory = SimpleNamespace(create=lambda _: StubWorkflowEngineClient())
+    monkeypatch.setattr(executor, "_process_intent", process_intent)
+    monkeypatch.setattr(executor, "_load_agent_cards", load_cards)
+    monkeypatch.setattr("host_agent.runtime.execute_psop", run_sdk)
+    executor._control_point_factory = lambda _context: None
+
+    await executor.execute(_context("wf-parallel"), queue)
+    sdk_updates = [(json.loads(event.metadata["__sdk_event__"]), event.status.state)
+                   for event in queue.events if "__sdk_event__" in event.metadata]
+    assert [(event["type"], state) for event, state in sdk_updates] == [
+        ("step_failed", TaskState.TASK_STATE_WORKING),
+        ("task_response", TaskState.TASK_STATE_WORKING),
+        ("error", TaskState.TASK_STATE_FAILED),
+    ]
+    assert sdk_updates[1][0]["data"] == {"step": "sibling", "status": "success"}
+    assert queue.events[-1].status.state is TaskState.TASK_STATE_FAILED
+
+
+@pytest.mark.asyncio
 async def test_sdk_events_remain_wrapped_through_stub_engine(monkeypatch):
     executor = _executor()
     queue = _EventQueue()

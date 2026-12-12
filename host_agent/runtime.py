@@ -370,6 +370,10 @@ class HostAgentExecutor(AgentExecutor):
                 **report_options,
             ):
                 event_count += 1
+                if event.get("type") == "error" and event.get("data", {}).get("error_code") == "workflow.step_failed":
+                    # A branch may fail while other branches are still emitting results.
+                    # The SDK yields a separate terminal error when the run has finished.
+                    event = {**event, "type": "step_failed"}
                 if event.get("type") in {"complete", "error"}:
                     terminal_event = event
                 await event_queue.enqueue_event(
