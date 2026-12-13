@@ -68,6 +68,7 @@ from host_agent.execution import (
     HostExecutionTracker,
     host_event_state,
     host_final_state,
+    normalize_host_event,
 )
 from samples.agents.util.negotiation_utils import detect_lang
 from samples.spn_host_agent.content import (
@@ -398,6 +399,7 @@ class LiveStreamingAgentExecutor(AgentExecutor):
                 lang=lang,
                 ssl_verify=self._ssl_verify,
             ):
+                event = normalize_host_event(event)
                 collected_events.append(event)
                 task_update = self._event_to_task_update(event, context, lang)
                 await event_queue.enqueue_event(task_update)
@@ -487,6 +489,8 @@ class LiveStreamingAgentExecutor(AgentExecutor):
             return f"<- {data.get('agent', '')}"
         if etype == "route_decision":
             return f"路由: {data.get('step', '')} -> {data.get('next', '')}" if zh else f"Route: {data.get('step', '')} -> {data.get('next', '')}"
+        if etype == "step_failed":
+            return f"步骤失败: {data.get('step', '')}" if zh else f"Step failed: {data.get('step', '')}"
         if etype == "step_complete":
             return f"步骤完成: {data.get('step', '')}" if zh else f"Step completed: {data.get('step', '')}"
         if etype == "task_status_changed":

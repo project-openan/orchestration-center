@@ -578,3 +578,32 @@ class TestResumeExecutionSse:
 
         assert response.name == "durable-response"
         durable.assert_awaited_once_with(request, "job-9", 34)
+
+
+@pytest.mark.asyncio
+async def test_failed_step_and_successful_sibling_are_both_recorded():
+    from orchestrate.core.model.execution_record import ExecutionStatus
+
+    events = [
+        {"type": "step_start", "data": {"step": "city1"}},
+        {"type": "step_start", "data": {"step": "city2"}},
+        {"type": "step_failed", "data": {"step": "city2", "error": "worker unavailable",
+                                        "error_code": "workflow.step_failed"}},
+        {"type": "task_response", "data": {"step": "city1", "outputs": ["recovered"]}},
+        {"type": "step_complete", "data": {"step": "city1"}},
+        {"type": "error", "data": {"error": "Workflow failed"}},
+    ]
+    with (
+        patch("orchestrate.server.sse_executor.OrchestrationEngine", return_value=_StubEngine(events)),
+        patch("common.custom.HandlerRegistry"),
+        patch("orchestrate.core.model.execution_record.ExecutionRecord") as record,
+    ):
+        response = await dispatch_intent_sse([HOST], "intent", target_agent=HOST.name)
+        frames = [json.loads(c.removeprefix("data: ")) async for c in response.body_iterator]
+    saved = record.call_args.kwargs
+    assert saved["status"] == ExecutionStatus.FAILED
+    assert saved["events"] == frames == events
+    success, failure = saved["execution_history"]
+    assert success["status"] == "success" and success["tasks"][0]["outputs"] == ["recovered"]
+    assert failure == {"step": "city2", "tasks": [], "status": "failed",
+                       "error": "worker unavailable", "error_code": "workflow.step_failed"}

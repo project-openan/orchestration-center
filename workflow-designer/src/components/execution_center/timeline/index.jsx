@@ -59,11 +59,13 @@ function groupEventsByStep(events, workflow) {
 
    for (const event of events) {
        const stepName = event.data?.step;
-       if (event.type === 'error' || event.type === 'dispatch_error') {
+       if (event.type === 'step_failed' || event.type === 'error' || event.type === 'dispatch_error') {
            // Error task IDs belong to the original PSOP namespace. An SDK ID,
            // agent name, or the most recently active step is not a mapping.
-           const targets = errorStepNames(workflow, event.data);
-           if (!event.data?.code && !event.data?.task_ids && stepName) targets.push(stepName);
+           const targets = event.type === 'step_failed' ? [stepName] : errorStepNames(workflow, event.data);
+           if (event.type !== 'step_failed' && !event.data?.code && !event.data?.task_ids && stepName) {
+               targets.push(stepName);
+           }
            for (const name of new Set(targets)) {
                const target = steps.get(name);
                if (target) {

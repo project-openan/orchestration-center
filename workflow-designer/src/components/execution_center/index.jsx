@@ -61,6 +61,7 @@ import ExecutionHostSelect from './ExecutionHostSelect.jsx';
 import RolePreviewPanel from './RolePreviewPanel.jsx';
 import { SandboxReportView } from '@/components/sandbox/SandboxDialog.jsx';
 import {
+    selectTimelineEvents,
     getNegotiationPayload,
     getRequestPayload,
     getResponsePayload,
@@ -1142,20 +1143,7 @@ const ExecutionCenter = ({ isDark }) => {
                 } : null);
                 setPsopStatus(record.final_psop || null);
                 clearRolePreview();
-                const displayEvents = (record.events || []).filter(e => {
-                    const t = e.type;
-                    return t === 'step_start' || t === 'step_complete' ||
-                        t === 'task_request' || t === 'task_response' ||
-                        t === 'task_status_changed' ||
-                        t === 'agent_request' || t === 'agent_response' ||
-                        t === 'agent_status_update' || t === 'agent_artifact_update' ||
-                        t === 'negotiation_request' || t === 'negotiation_resolved' ||
-                        t === 'negotiation_failed' ||
-                        t === 'resolution' || t === 'dispatch_error' ||
-                        t === 'complete' || t === 'error' || t === 'close' ||
-                        t === 'workflow_complete';
-                });
-                setEvents(displayEvents);
+                setEvents(selectTimelineEvents(record.events));
                 setIsRunning(false);
                 setRunningId(null);
                 setSelectedSandboxReport(null);

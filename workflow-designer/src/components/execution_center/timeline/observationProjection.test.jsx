@@ -4,6 +4,7 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import ExecutionTimeline from './index.jsx';
+import { selectTimelineEvents } from '../a2atEvents';
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: key => key }) }));
 
@@ -50,6 +51,42 @@ it('renders canonical latest attempt and failed step without an untruncated even
         expect(container.textContent).toContain('业务结果Canonical conclusion');
         expect(container.textContent).toContain('Canonical output');
         expect(container.textContent).not.toMatch(/Prior failure|Conflicting result|Beyond watermark/);
+    } finally {
+        await act(async () => root.unmount());
+        delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    }
+});
+
+it('keeps a failed step and its completed sibling distinct before and after replay', async () => {
+    const events = [
+        { type: 'step_start', timestamp: 1, data: { step: 'City1' } },
+        { type: 'agent_request', timestamp: 1.1, data: { agent: 'Worker1', step: 'City1' } },
+        { type: 'step_start', timestamp: 2, data: { step: 'City2' } },
+        { type: 'step_failed', timestamp: 3, data: { step: 'City2', error: 'worker unavailable' } },
+        { type: 'step_complete', timestamp: 4, data: { step: 'City1' } },
+        { type: 'error', timestamp: 5, data: { error: 'Workflow failed' } },
+    ];
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    try {
+        const render = async (frames, running) => {
+            await act(async () => root.render(<ExecutionTimeline events={frames} isRunning={running} />));
+            expect(container.textContent).toContain('City2失败');
+            expect(container.textContent).toContain('worker unavailable');
+        };
+        await render(events.slice(0, 4), true);
+        expect(container.textContent).toContain('City1执行中');
+        await render(events, false);
+        expect(container.textContent).toContain('City1已完成');
+        await render(selectTimelineEvents(events), false);
+        expect(container.textContent).toContain('City1已完成');
+        const bothFailed = [...events.slice(0, 4),
+            { type: 'step_failed', timestamp: 4, data: { step: 'City1', error: 'first worker failed' } },
+            events.at(-1)];
+        await render(selectTimelineEvents(bothFailed), false);
+        expect(container.textContent).toContain('City1失败');
+        expect(container.textContent).toContain('first worker failed');
     } finally {
         await act(async () => root.unmount());
         delete globalThis.IS_REACT_ACT_ENVIRONMENT;

@@ -96,17 +96,19 @@ class TestOrchestrateSop:
             mock_gen.generate_from_sop_text.assert_called_once()
             mock_handler.handle.assert_called_once()
 
-    @pytest.mark.parametrize("body, expected", [
-        ({}, 422),
-        ({"sop_content": 123}, 422),
-        ({"sop_content": "Step", "name": "x" * 257}, 422),
-        ({"sop_content": ""}, 400),
-        ({"sop_content": "   "}, 400),
+    @pytest.mark.parametrize("body, expected, detail", [
+        ({}, 422, "Invalid SOP request"),
+        ({"sop_content": 123}, 422, "Invalid SOP request"),
+        ({"sop_content": "Step", "name": "x" * 257}, 422, "Invalid SOP request"),
+        ({"sop_content": ""}, 400, "SOP content is empty"),
+        ({"sop_content": "   "}, 400, "SOP content is empty"),
+        ({"sop_content": " ", "name": "x" * 257}, 400, "SOP content is empty"),
+        ({"sop_content": "", "binding": "bad"}, 422, "Invalid generation options"),
     ])
-    def test_invalid_sop_is_a_client_error(self, client, body, expected):
+    def test_invalid_sop_is_a_client_error(self, client, body, expected, detail):
         response = client.post("/api/v1/orchestrate/sop", json=body)
         assert response.status_code == expected
-        assert "validation error" not in response.text.lower()
+        assert response.json() == {"detail": detail}
 
     def test_sop_txt_file_upload(self, client):
         mock_psop = MagicMock()

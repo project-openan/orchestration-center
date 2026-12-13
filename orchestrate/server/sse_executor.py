@@ -245,13 +245,18 @@ def _build_sse_response(
                 elif evt_type == "complete":
                     saw_terminal_event = True
 
-                if evt_type in {"step_start", "step_complete", "task_response"} and evt_data.get("step"):
+                if evt_type in {"step_start", "step_complete", "step_failed", "task_response"} and evt_data.get("step"):
                     name = evt_data["step"]
                     step = step_history.setdefault(name, {"step": name, "tasks": []})
                     if evt_type == "task_response":
                         step["tasks"].append(evt_data)
                     elif evt_type == "step_complete":
                         step["status"] = "success"
+                    elif evt_type == "step_failed":
+                        step["status"] = "failed"
+                        for key in ("error", "error_code"):
+                            if key in evt_data:
+                                step[key] = evt_data[key]
 
                 yield f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
 

@@ -68,6 +68,7 @@ from host_agent.execution import (
     HostExecutionTracker,
     host_event_state,
     host_final_state,
+    normalize_host_event,
 )
 from host_agent.role_dispatch import (
     RoleDispatchEngineClient,
@@ -370,10 +371,7 @@ class HostAgentExecutor(AgentExecutor):
                 **report_options,
             ):
                 event_count += 1
-                if event.get("type") == "error" and event.get("data", {}).get("error_code") == "workflow.step_failed":
-                    # A branch may fail while other branches are still emitting results.
-                    # The SDK yields a separate terminal error when the run has finished.
-                    event = {**event, "type": "step_failed"}
+                event = normalize_host_event(event)
                 if event.get("type") in {"complete", "error"}:
                     terminal_event = event
                 await event_queue.enqueue_event(
@@ -560,6 +558,9 @@ class HostAgentExecutor(AgentExecutor):
                 f"路由: {data.get('step', '')} -> {data.get('next', '')}"
                 if zh else
                 f"Route: {data.get('step', '')} -> {data.get('next', '')}"
+            ),
+            "step_failed": (
+                f"步骤失败: {data.get('step', '')}" if zh else f"Step failed: {data.get('step', '')}"
             ),
             "step_complete": (
                 f"步骤完成: {data.get('step', '')}" if zh else f"Step completed: {data.get('step', '')}"

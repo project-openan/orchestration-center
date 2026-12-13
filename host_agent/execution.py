@@ -49,6 +49,19 @@ class HostExecutionTracker:
         return True
 
 
+def normalize_host_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Keep named branch failures nonterminal while sibling steps finish."""
+    if event.get("type") != "error":
+        return event
+    data = event.get("data")
+    if not isinstance(data, dict):
+        return {**event, "data": {"error": "Invalid workflow error payload"}}
+    step = data.get("step")
+    if data.get("error_code") == "workflow.step_failed" and isinstance(step, str) and step.strip():
+        return {**event, "type": "step_failed"}
+    return event
+
+
 def host_event_state(event_type: str) -> TaskState:
     """Map a workflow event to an A2A task state."""
     if event_type == "complete":

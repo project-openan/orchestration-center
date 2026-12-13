@@ -347,8 +347,7 @@ async def test_plain_host_passes_only_referenced_worker_cards_to_the_sdk(monkeyp
         assert queue.events[-1].status.state == TaskState.TASK_STATE_COMPLETED
 
 
-@pytest.mark.asyncio
-async def test_step_failure_keeps_a2a_open_for_parallel_sibling_results(monkeypatch):
+async def _execute_sdk_sequence(monkeypatch, events):
     executor = _executor()
     queue = _EventQueue()
 
@@ -364,9 +363,8 @@ async def test_step_failure_keeps_a2a_open_for_parallel_sibling_results(monkeypa
         return intent
 
     async def run_sdk(**_kwargs):
-        yield {"type": "error", "data": {"step": "failed", "error_code": "workflow.step_failed"}}
-        yield {"type": "task_response", "data": {"step": "sibling", "status": "success"}}
-        yield {"type": "error", "data": {"error": "Step execution failed"}}
+        for event in events:
+            yield event
 
     executor._workflow_repository.get = load_workflow
     executor._engine_client_factory = SimpleNamespace(create=lambda _: StubWorkflowEngineClient())
@@ -378,13 +376,43 @@ async def test_step_failure_keeps_a2a_open_for_parallel_sibling_results(monkeypa
     await executor.execute(_context("wf-parallel"), queue)
     sdk_updates = [(json.loads(event.metadata["__sdk_event__"]), event.status.state)
                    for event in queue.events if "__sdk_event__" in event.metadata]
+    return sdk_updates, queue.events[-1].status.state
+
+
+@pytest.mark.asyncio
+async def test_step_failure_keeps_a2a_open_for_parallel_sibling_results(monkeypatch):
+    sdk_updates, final = await _execute_sdk_sequence(monkeypatch, [
+        {"type": "error", "data": {"step": "failed", "error_code": "workflow.step_failed"}},
+        {"type": "task_response", "data": {"step": "sibling", "status": "success"}},
+        {"type": "error", "data": {"error": "Step execution failed"}},
+    ])
     assert [(event["type"], state) for event, state in sdk_updates] == [
         ("step_failed", TaskState.TASK_STATE_WORKING),
         ("task_response", TaskState.TASK_STATE_WORKING),
         ("error", TaskState.TASK_STATE_FAILED),
     ]
     assert sdk_updates[1][0]["data"] == {"step": "sibling", "status": "success"}
-    assert queue.events[-1].status.state is TaskState.TASK_STATE_FAILED
+    assert final == TaskState.TASK_STATE_FAILED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", [None, "invalid", [], {"error": "bad", "error_code": "workflow.step_failed"}])
+async def test_error_without_a_step_remains_terminal(monkeypatch, data):
+    updates, final = await _execute_sdk_sequence(monkeypatch, [{"type": "error", "data": data}])
+    (event, state), = updates
+    assert event["type"] == "error"
+    assert event["data"] == (data if isinstance(data, dict) else {"error": "Invalid workflow error payload"})
+    assert state == final == TaskState.TASK_STATE_FAILED
+
+
+@pytest.mark.asyncio
+async def test_only_step_failures_do_not_imply_success_on_eof(monkeypatch):
+    updates, final = await _execute_sdk_sequence(monkeypatch, [
+        {"type": "error", "data": {"step": name, "error_code": "workflow.step_failed"}}
+        for name in ("city1", "city2")
+    ])
+    assert [event["type"] for event, _ in updates] == ["step_failed", "step_failed"]
+    assert final == TaskState.TASK_STATE_FAILED
 
 
 @pytest.mark.asyncio

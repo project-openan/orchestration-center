@@ -246,9 +246,10 @@ integrations are described in [transport configuration](../transport-runtime.md)
     |-------------|-------------------------------------------------------------------|
     | 400         | Invalid filename, invalid PDF format, empty SOP content, chapter parsing failure |
     | 413         | File exceeds 100 MB                                               |
-    | 422         | Missing `sop_content` field (Pydantic validation)                  |
+    | 422         | Invalid generation options, missing or mistyped `sop_content`, or field length exceeded                  |
     | 500         | Internal error during PDF parsing                                 |
     | 503         | Concurrency limit reached, server busy                            |
+For JSON requests, validate generation options first (422), then reject empty or whitespace-only content (400), then validate remaining SOP fields (422).
 
 ---
 
@@ -584,6 +585,7 @@ Execution endpoints return `text/event-stream`. Parse JSON from `data:` frames; 
 | `start` | Search/load/dispatch phase; may occur multiple times. Inspect `data.phase` when present. |
 | `psop_update` | Workflow snapshot in `data.psop`; tolerate object or serialized JSON. |
 | SDK events | Task, step, agent, routing, negotiation, notification and authorization events are passed through; the set is not a closed list of eleven events. Ignore/log unknown types safely. |
+| `step_failed` | Only the step named by `data.step` has failed. Keep consuming sibling results until the execution outcome arrives. |
 | `complete`, `error`, `cancelled` | Execution outcomes. Cancellation is not successful completion. Error text may be in data or top-level message. |
 
 There is no center-generated `init` event and no guaranteed named `event: close` or JSON `close` frame. Detect transport EOF; EOF without a terminal outcome must not be interpreted as success. Heartbeats mean the connection is active, not that execution succeeded. This is a task execution stream, not the independent, task-state-agnostic Notification-T subscription.
