@@ -1,0 +1,19 @@
+{
+    "start": "工作流开始: {workflow}",
+    "start_unnamed": "工作流开始",
+    "step_start": "步骤开始: {step}",
+    "step_complete": "步骤完成: {step}",
+    "step_failed": "步骤失败: {step}",
+    "agent_request": "-> {agent}",
+    "agent_response": "<- {agent}",
+    "route_decision": "路由: {step} -> {next}",
+    "task_status_changed": "状态: {status}",
+    "negotiation_request": "协商请求: {agent}",
+    "negotiation_resolved": "协商解决: {agent}",
+    "negotiation_failed": "协商失败: {agent}",
+    "authorization_request": "授权请求: {agent}",
+    "notification": "通知: {agent}",
+    "complete": "工作流执行完成",
+    "error": "错误: {error}",
+    "close": "流已结束"
+}

@@ -70,6 +70,7 @@ from host_agent.execution import (
     host_final_state,
     normalize_host_event,
 )
+from host_agent.i18n import event_summary
 from samples.agents.util.negotiation_utils import detect_lang
 from samples.spn_host_agent.content import (
     INFORMATION_NEGOTIATION_PROPOSE_URI,
@@ -460,7 +461,7 @@ class LiveStreamingAgentExecutor(AgentExecutor):
     ):
         etype = event.get("type", "")
         data = event.get("data", {})
-        summary = self._event_summary(etype, data, lang)
+        summary = event_summary(etype, data, lang)
         metadata = {"__sdk_event__": json.dumps(event, ensure_ascii=False, default=str)}
 
         state = host_event_state(etype)
@@ -474,56 +475,21 @@ class LiveStreamingAgentExecutor(AgentExecutor):
             metadata=metadata,
         )
 
-    def _event_summary(self, etype: str, data: dict, lang: str) -> str:
-        zh = lang == "zh"
-        if etype == "start":
-            wf_name = data.get("workflow", "")
-            if zh:
-                return f"工作流开始: {wf_name}" if wf_name else "工作流开始"
-            return f"Workflow started: {wf_name}" if wf_name else "Workflow started"
-        if etype == "step_start":
-            return f"步骤开始: {data.get('step', '')}" if zh else f"Step started: {data.get('step', '')}"
-        if etype == "agent_request":
-            return f"-> {data.get('agent', '')}"
-        if etype == "agent_response":
-            return f"<- {data.get('agent', '')}"
-        if etype == "route_decision":
-            return f"路由: {data.get('step', '')} -> {data.get('next', '')}" if zh else f"Route: {data.get('step', '')} -> {data.get('next', '')}"
-        if etype == "step_failed":
-            return f"步骤失败: {data.get('step', '')}" if zh else f"Step failed: {data.get('step', '')}"
-        if etype == "step_complete":
-            return f"步骤完成: {data.get('step', '')}" if zh else f"Step completed: {data.get('step', '')}"
-        if etype == "task_status_changed":
-            return f"状态: {data.get('status', '')}" if zh else f"Status: {data.get('status', '')}"
-        if etype == "negotiation_request":
-            return f"协商请求: {data.get('agent', '')}" if zh else f"Negotiation request: {data.get('agent', '')}"
-        if etype == "negotiation_resolved":
-            return f"协商解决: {data.get('agent', '')}" if zh else f"Negotiation resolved: {data.get('agent', '')}"
-        if etype == "negotiation_failed":
-            return f"协商失败: {data.get('agent', '')}" if zh else f"Negotiation failed: {data.get('agent', '')}"
-        if etype == "complete":
-            return "工作流执行完成" if zh else "Workflow execution complete"
-        if etype == "error":
-            return f"错误: {data.get('error', '')}" if zh else f"Error: {data.get('error', '')}"
-        if etype == "close":
-            return "流结束" if zh else "Stream closed"
-        return etype
-
     def _error_task(
         self,
         context: RequestContext,
         error_msg: str,
         lang: str,
     ) -> TaskStatusUpdateEvent:
-        err_prefix = "错误" if lang == "zh" else "Error"
+        data = {"error": error_msg}
         return TaskStatusUpdateEvent(
             task_id=context.task_id,
             context_id=context.context_id,
             status=TaskStatus(
                 state=TaskState.TASK_STATE_FAILED,
-                message=Message(role=2, parts=[Part(text=f"{err_prefix}: {error_msg}")]),
+                message=Message(role=2, parts=[Part(text=event_summary("error", data, lang))]),
             ),
             metadata={"__sdk_event__": json.dumps(
-                {"type": "error", "data": {"error": error_msg}}, ensure_ascii=False
+                {"type": "error", "data": data}, ensure_ascii=False
             )},
         )

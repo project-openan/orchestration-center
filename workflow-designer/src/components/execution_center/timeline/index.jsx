@@ -15,7 +15,7 @@
 //    License for the specific language governing permissions and limitations
 //    under the License.
 import React, { useMemo, useState, useCallback } from 'react';
-import { observedSteps, observationOutcome, timelineStatusText } from './observationProjection';
+import { observedSteps, observationOutcome } from './observationProjection';
 import ReactMarkdown from 'react-markdown';
 import { useTranslation } from 'react-i18next';
 import { errorStepNames, formatRoleResolution, formatWorkflowError } from '../workflowErrors.js';
@@ -196,11 +196,14 @@ function groupEventsByStep(events, workflow) {
  * Step status visualization (Phase 3.6)
  * ────────────────────────────────────────────────────────────────── */
 
+const inactiveStatus = { icon: Clock, color: 'text-zinc-400', dot: 'bg-zinc-300' };
 const StepStatusMap = {
-    pending:   { icon: Clock,        color: 'text-zinc-400',    dot: 'bg-zinc-300' },
-    running:   { icon: Loader,       color: 'text-blue-500',    dot: 'bg-blue-500 animate-pulse' },
-    completed: { icon: CheckCircle2, color: 'text-emerald-500', dot: 'bg-emerald-500' },
-    failed:    { icon: XCircle,      color: 'text-rose-500',    dot: 'bg-rose-500' },
+    pending: { ...inactiveStatus, label: 'execution.timeline.pending' },
+    cancelled: { ...inactiveStatus, label: 'execution.timeline.cancelled' },
+    skipped: { ...inactiveStatus, label: 'execution.timeline.skipped' },
+    running: { icon: Loader, color: 'text-blue-500', dot: 'bg-blue-500 animate-pulse', label: 'execution.running' },
+    completed: { icon: CheckCircle2, color: 'text-emerald-500', dot: 'bg-emerald-500', label: 'execution.completed' },
+    failed: { icon: XCircle, color: 'text-rose-500', dot: 'bg-rose-500', label: 'execution.status_failed' },
 };
 
 function formatDuration(startTime, endTime) {
@@ -255,6 +258,7 @@ const MarkdownRenderer = React.memo(({ text }) => {
  * ────────────────────────────────────────────────────────────────── */
 
 const ProtocolCard = React.memo(({ direction, data, timestamp, isDark }) => {
+    const { t } = useTranslation();
     const [showText, setShowText] = useState(false);
     const [expanded, setExpanded] = useState(false);
     if (!data) return null;
@@ -350,7 +354,7 @@ const ProtocolCard = React.memo(({ direction, data, timestamp, isDark }) => {
                                 className="flex items-center gap-1 text-[10px] font-medium text-zinc-500 hover:text-zinc-700 dark:text-zinc-400 dark:hover:text-zinc-200 transition-colors"
                             >
                                 {showText ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-                                Text Part
+                                {t('execution.timeline.textPart')}
                             </button>
                             {showText && (
                                 <div className="mt-2 overflow-y-auto custom-scrollbar">
@@ -370,7 +374,8 @@ const ProtocolCard = React.memo(({ direction, data, timestamp, isDark }) => {
  * ────────────────────────────────────────────────────────────────── */
 
 const AgentInteraction = React.memo(({ interaction, isDark }) => {
-    const agent = interaction.agent || 'Unknown';
+    const { t } = useTranslation();
+    const agent = interaction.agent || t('execution.unknown_status');
     const [negExpanded, setNegExpanded] = useState(false);
     return (
         <div className="rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50/50 dark:bg-zinc-800/30 overflow-hidden">
@@ -397,7 +402,7 @@ const AgentInteraction = React.memo(({ interaction, isDark }) => {
                             onClick={() => setNegExpanded(!negExpanded)}
                         >
                             <MessageSquare size={11} />
-                            协商 ({interaction.negotiations.length} 轮)
+                            {t('execution.timeline.negotiation', { count: interaction.negotiations.length })}
                             <span className="ml-auto text-amber-400">
                                 {negExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
                             </span>
@@ -423,7 +428,7 @@ const AgentInteraction = React.memo(({ interaction, isDark }) => {
                                                 {content ? (
                                                     <MarkdownRenderer text={content} />
                                                 ) : (
-                                                    <span className="text-[10px] italic text-zinc-400">No Negotiation-T content</span>
+                                                    <span className="text-[10px] italic text-zinc-400">{t('execution.timeline.noNegotiation')}</span>
                                                 )}
                                                 {Object.entries(negotiation.metadata).length > 0 && (
                                                     <div className="mt-2 space-y-1">
@@ -457,6 +462,7 @@ const AgentInteraction = React.memo(({ interaction, isDark }) => {
  * ────────────────────────────────────────────────────────────────── */
 
 const SelfLoopCard = React.memo(({ step, isDark }) => {
+    const { t } = useTranslation();
     const [expanded, setExpanded] = useState(false);
     const renderOutput = () => {
         if (!step.output) return null;
@@ -479,7 +485,7 @@ const SelfLoopCard = React.memo(({ step, isDark }) => {
                 <div className="w-6 h-6 rounded-full bg-gradient-to-br from-purple-400 to-pink-500 flex items-center justify-center shrink-0">
                     <RotateCcw size={12} className="text-white" />
                 </div>
-                <span className="text-xs font-bold text-purple-600 dark:text-purple-400">Self-Loop (Local Processing)</span>
+                <span className="text-xs font-bold text-purple-600 dark:text-purple-400">{t('execution.timeline.selfLoop')}</span>
                 {step.output && (
                     <span className="ml-auto text-purple-400">
                         {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
@@ -494,7 +500,7 @@ const SelfLoopCard = React.memo(({ step, isDark }) => {
             {step.status === 'running' && !step.output && (
                 <div className="flex items-center gap-2 text-xs text-purple-500">
                     <Loader size={12} className="animate-spin" />
-                    <span>Processing...</span>
+                    <span>{t('execution.timeline.processing')}</span>
                 </div>
             )}
         </div>
@@ -506,12 +512,13 @@ const SelfLoopCard = React.memo(({ step, isDark }) => {
  * ────────────────────────────────────────────────────────────────── */
 
 const RouteDecisionCard = React.memo(({ data }) => {
+    const { t } = useTranslation();
     if (!data) return null;
     return (
         <div className="flex items-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50/50 dark:bg-zinc-900/40 p-2 ml-4">
             <GitBranch size={14} className="text-zinc-500" />
             <span className="text-[10px] font-bold text-zinc-600 dark:text-zinc-400">
-                Route: <span className="text-zinc-800 dark:text-zinc-200">{data.step || ''}</span>
+                {t('execution.timeline.route')} <span className="text-zinc-800 dark:text-zinc-200">{data.step || ''}</span>
                 <ChevronRight size={10} className="inline mx-1" />
                 <span className="text-blue-600 dark:text-blue-400">{data.next || data.next_step || ''}</span>
             </span>
@@ -525,19 +532,20 @@ const RouteDecisionCard = React.memo(({ data }) => {
  * ────────────────────────────────────────────────────────────────── */
 
 const ObservedTaskCard = React.memo(({ task }) => {
+    const { t } = useTranslation();
     const status = StepStatusMap[task.status] || StepStatusMap.pending;
     return (
         <div className="space-y-2 rounded-lg border border-zinc-200 dark:border-zinc-700 p-3">
             <div className="flex items-center justify-between gap-3 text-xs">
                 <span className="font-medium">{task.description ?? task.taskRef}</span>
-                <span className={status.color}>{timelineStatusText(task.status)}</span>
+                <span className={status.color}>{t(status.label)}</span>
             </div>
-            <div className="text-xs text-zinc-500">{task.agent} · 第 {task.attempt} 次（已上报 {task.attemptCount} 次）</div>
+            <div className="text-xs text-zinc-500">{task.agent} · {t('execution.timeline.attempt', { attempt: task.attempt, count: task.attemptCount })}</div>
             {task.inputSummary && (
-                <div><div className="text-xs font-semibold text-zinc-500">业务请求</div><MarkdownRenderer text={task.inputSummary} /></div>
+                <div><div className="text-xs font-semibold text-zinc-500">{t('execution.timeline.businessRequest')}</div><MarkdownRenderer text={task.inputSummary} /></div>
             )}
             {task.content && (
-                <div><div className="text-xs font-semibold text-zinc-500">业务结果</div><MarkdownRenderer text={task.content} /></div>
+                <div><div className="text-xs font-semibold text-zinc-500">{t('execution.timeline.businessResult')}</div><MarkdownRenderer text={task.content} /></div>
             )}
             {task.progress.filter(item => !task.content.includes(item)).map(item => <MarkdownRenderer key={item} text={item} />)}
             {task.outputs && Object.keys(task.outputs).length > 0 && (
@@ -549,6 +557,7 @@ const ObservedTaskCard = React.memo(({ task }) => {
 });
 
 const StepPhase = React.memo(({ step, isDark }) => {
+    const { t } = useTranslation();
     const statusInfo = StepStatusMap[step.status] || StepStatusMap.pending;
     const StatusIcon = statusInfo.icon;
     const duration = formatDuration(step.startTime, step.endTime);
@@ -589,10 +598,10 @@ const StepPhase = React.memo(({ step, isDark }) => {
                         </div>
                         <div className="flex items-center gap-2 mt-0.5">
                             <span className={`text-[10px] font-medium ${statusInfo.color}`}>
-                                {timelineStatusText(step.status)}
+                                {t(statusInfo.label)}
                             </span>
                             {duration && <span className="text-[10px] text-zinc-400">· {duration}</span>}
-                            {interactionCount > 0 && <span className="text-[10px] text-zinc-400">· {interactionCount} 次交互</span>}
+                            {interactionCount > 0 && <span className="text-[10px] text-zinc-400">· {t('execution.timeline.interactions', { count: interactionCount })}</span>}
                         </div>
                     </div>
                     {hasContent && (
@@ -637,6 +646,7 @@ const StepPhase = React.memo(({ step, isDark }) => {
  * ────────────────────────────────────────────────────────────────── */
 
 const WorkflowHeader = React.memo(({ events, steps, isRunning, observation, workflow }) => {
+    const { t } = useTranslation();
     const startEvent = events.find(e => e.type === 'start');
     const completeEvent = events.find(e => e.type === 'complete');
     const errorEvent = events.find(e => e.type === 'error' || e.type === 'dispatch_error');
@@ -665,15 +675,15 @@ const WorkflowHeader = React.memo(({ events, steps, isRunning, observation, work
                     <StatusIcon size={20} className={statusInfo.color + (overallStatus === 'running' ? ' animate-spin' : '')} />
                 </div>
                 <div className="flex-1 min-w-0">
-                    <div className="text-sm font-semibold text-zinc-900 dark:text-white truncate">{wfName || 'Workflow Execution'}</div>
+                    <div className="text-sm font-semibold text-zinc-900 dark:text-white truncate">{wfName || t('execution.sub_menu_execution')}</div>
                     <div className="flex items-center gap-2 mt-0.5">
                         <span className={`text-xs font-medium ${statusInfo.color}`}>
-                            {timelineStatusText(overallStatus)}
+                            {t(statusInfo.label)}
                         </span>
                         {totalSteps > 0 && (
                             <span className="text-xs text-zinc-400">
-                                · {completedSteps}/{totalSteps} 步骤
-                                {failedSteps > 0 && <span className="text-rose-500"> ({failedSteps} 失败)</span>}
+                                · {t('execution.timeline.progress', { completed: completedSteps, total: totalSteps })}
+                                {failedSteps > 0 && <span className="text-rose-500"> ({t('execution.timeline.failedSteps', { count: failedSteps })})</span>}
                             </span>
                         )}
                         {duration && <span className="text-xs text-zinc-400">· {duration}</span>}
@@ -714,8 +724,8 @@ const ExecutionTimeline = React.memo(({ events, isDark, isRunning, workflow, obs
                 <div className="w-16 h-16 rounded-2xl bg-zinc-100 dark:bg-zinc-800 flex items-center justify-center mb-4">
                     <Clock size={28} strokeWidth={1.5} />
                 </div>
-                <p className="text-sm font-medium">等待执行</p>
-                <p className="text-xs text-zinc-400 dark:text-zinc-500 mt-1">执行工作流后将在此显示进度</p>
+                <p className="text-sm font-medium">{t('execution.waiting_execution')}</p>
+                <p className="text-xs text-zinc-400 dark:text-zinc-500 mt-1">{t('execution.timeline.emptyHint')}</p>
             </div>
         );
     }

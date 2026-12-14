@@ -166,7 +166,7 @@ export function getNegotiationPayload(event) {
 }
 
 const timelineTypes = new Set([
-    'step_start', 'step_complete', 'step_failed', 'task_request', 'task_response', 'task_status_changed',
+    'start', 'step_start', 'step_complete', 'step_failed', 'task_request', 'task_response', 'task_status_changed',
     'agent_request', 'agent_response', 'agent_status_update', 'agent_artifact_update',
     'negotiation_request', 'negotiation_resolved', 'negotiation_failed', 'resolution', 'dispatch_error',
     'complete', 'error', 'close', 'workflow_complete',

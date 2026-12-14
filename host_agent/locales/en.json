@@ -1,0 +1,19 @@
+{
+    "start": "Workflow started: {workflow}",
+    "start_unnamed": "Workflow started",
+    "step_start": "Step started: {step}",
+    "step_complete": "Step completed: {step}",
+    "step_failed": "Step failed: {step}",
+    "agent_request": "-> {agent}",
+    "agent_response": "<- {agent}",
+    "route_decision": "Route: {step} -> {next}",
+    "task_status_changed": "Status: {status}",
+    "negotiation_request": "Negotiation request: {agent}",
+    "negotiation_resolved": "Negotiation resolved: {agent}",
+    "negotiation_failed": "Negotiation failed: {agent}",
+    "authorization_request": "Authorization request: {agent}",
+    "notification": "Notification: {agent}",
+    "complete": "Workflow execution complete",
+    "error": "Error: {error}",
+    "close": "Stream closed"
+}

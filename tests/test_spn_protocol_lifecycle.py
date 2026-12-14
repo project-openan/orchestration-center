@@ -1758,6 +1758,7 @@ async def test_live_streaming_psop_lookup_helpers(monkeypatch):
     [
         ("start", {"workflow": "直播保障"}, "zh", "工作流开始: 直播保障"),
         ("start", {}, "en", "Workflow started"),
+        ("step_failed", {"step": "city-2"}, "en", "Step failed: city-2"),
         ("step_start", {"step": "s1"}, "zh", "步骤开始: s1"),
         ("agent_request", {"agent": "RAN Agent"}, "en", "-> RAN Agent"),
         ("agent_response", {"agent": "RAN Agent"}, "zh", "<- RAN Agent"),
@@ -1775,7 +1776,9 @@ async def test_live_streaming_psop_lookup_helpers(monkeypatch):
 )
 def test_event_summary_maps_sdk_events_to_stream_text(etype, data, lang, expected):
     executor = LiveStreamingAgentExecutor.__new__(LiveStreamingAgentExecutor)
-    assert executor._event_summary(etype, data, lang) == expected
+    context = SimpleNamespace(task_id="task-1", context_id="ctx-1")
+    update = executor._event_to_task_update({"type": etype, "data": data}, context, lang)
+    assert update.status.message.parts[0].text == expected
 
 
 @pytest.mark.parametrize("lang, prefix", [("zh", "错误: "), ("en", "Error: ")])

@@ -17,6 +17,7 @@
 
 from collections import OrderedDict
 import json
+from string import Formatter
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -26,11 +27,53 @@ import httpx
 from a2a.types import AgentCapabilities, AgentCard, AgentInterface, TaskState
 from workflow_engine import MessageContent, StubWorkflowEngineClient
 
+from host_agent import i18n
 from host_agent.adapters import DefaultEngineClientFactory, RegistryAgentCardProvider
 from host_agent.center_dispatch import KEY_ENV, write_center_dispatch_proof
 from host_agent.config import HostAgentConfig
 from host_agent.execution import HostExecutionTracker
 from host_agent.runtime import HostAgentExecutor
+
+
+def test_event_translations_have_matching_keys_and_parameters():
+    def placeholders(language):
+        return {
+            key: {field for _, field, _, _ in Formatter().parse(template) if field}
+            for key, template in i18n._messages(language).items()
+        }
+
+    english = placeholders("en")
+    assert english["step_failed"] == {"step"}
+    assert placeholders("zh") == english
+
+
+def test_missing_locale_falls_back_without_interrupting_the_host(monkeypatch, tmp_path):
+    locales = tmp_path / "locales"
+    locales.mkdir()
+    (locales / "en.json").write_text('{"step_failed":"Failed: {step}"}', encoding="utf-8")
+    monkeypatch.setattr(i18n, "files", lambda package: tmp_path)
+    i18n._messages.cache_clear()
+    try:
+        assert i18n.event_summary("step_failed", {"step": "s1"}, "zh") == "Failed: s1"
+        assert i18n.event_summary("custom-{event}", {}, "zh") == "custom-{event}"
+    finally:
+        i18n._messages.cache_clear()
+
+
+def test_step_failure_localizes_the_summary_only():
+    executor = _executor()
+    event = {"type": "step_failed", "data": {"step": "worker-{1}", "error": "bad output"}}
+    context = _context()
+    english = executor._event_to_task_update(event, context, "en")
+    chinese = executor._event_to_task_update(event, context, "zh")
+    regional = executor._event_to_task_update(event, context, "zh-CN")
+
+    assert english.status.message.parts[0].text == "Step failed: worker-{1}"
+    assert chinese.status.message.parts[0].text != english.status.message.parts[0].text
+    assert regional.status.message.parts[0].text == chinese.status.message.parts[0].text
+    for update in (english, chinese, regional):
+        assert update.status.state == TaskState.TASK_STATE_WORKING
+        assert json.loads(update.metadata["__sdk_event__"]) == event
 
 
 class _EventQueue:
