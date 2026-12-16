@@ -109,7 +109,7 @@ from orchestrate.server.auth import (
 
 solution_package_manager = SolutionPackageManager()
 
-app = FastAPI(title="Workflow Orchestration API", version="1.0.0", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Workflow Orchestration API", version="1.2.0", docs_url=None, redoc_url=None, openapi_url=None)
 
 config = get_conf()
 

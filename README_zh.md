@@ -463,10 +463,10 @@ A2AT_LLM_BASE_URL=https://api.deepseek.com
 
 workflow-engine 不初始化已废弃的协商状态机。上述配置与上文的 `LLM_CHAT_*` 相互独立，两者之间没有自动派生关系。
 
-该集成要求 `workflow-exec-engine>=0.1.3,<0.2` 与 `a2a-t-sdk>=1.2.0,<2`，与 `pyproject.toml` 一致。
-`a2a-t-sdk` 1.2.x 已在 PyPI 发布；`workflow-exec-engine` 0.1.3 尚未发布，`requirements.txt`
-暂按候选提交 `f5012af` 从项目仓库安装。当前中心从该引擎 SDK 导入 `agent_card_name`，已发布的
-0.1.2 wheel 不提供该符号，不能改用旧版 wheel。0.1.0 与 0.0.9 包不包含管理认证 API。
+编排中心 1.2.0 通过 `requirements.txt` 从 PyPI 安装 `workflow-exec-engine==1.0.0`。
+`pyproject.toml` 声明的兼容范围为 `workflow-exec-engine>=1.0.0,<2` 和 `a2a-t-sdk>=1.2.0,<2`。
+从 Git 快照升级时，请重新执行 `python -m pip install -r requirements.txt`。
+旧版 0.1.2 wheel 缺少中心筛选 AgentCard 所需的 `agent_card_name`。
 
 ## 文档导航
 

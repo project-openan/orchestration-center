@@ -494,13 +494,11 @@ queries. Generic hosts can inject `OrchestrationWorkflowRepository(auth_provider
 OAuth2 provider. With no credentials, snapshot execution is still available;
 center lookups require authentication and fail with 401 when it is absent.
 
-This integration requires `workflow-exec-engine>=0.1.3,<0.2` and
-`a2a-t-sdk>=1.2.0,<2`, matching `pyproject.toml`. `a2a-t-sdk` 1.2.x is published on PyPI.
-`workflow-exec-engine` 0.1.3 is not published yet, so `requirements.txt` installs candidate
-commit `f5012af` from the project repository until that release exists. The current center
-imports `agent_card_name` from this engine SDK; the published 0.1.2 wheel does not provide
-it, so do not substitute an older wheel for this integration. The 0.1.0 and 0.0.9 packages
-do not contain the management-authentication API.
+Orchestration Center 1.2.0 installs `workflow-exec-engine==1.0.0` from PyPI
+via `requirements.txt`. The compatibility ranges in `pyproject.toml` are
+`workflow-exec-engine>=1.0.0,<2` and `a2a-t-sdk>=1.2.0,<2`.
+When upgrading from a Git snapshot, reinstall with `python -m pip install -r requirements.txt`.
+The 0.1.2 wheel lacks `agent_card_name`, which the center uses to filter AgentCards.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
