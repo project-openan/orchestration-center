@@ -21,6 +21,8 @@ SPDX-License-Identifier: Apache-2.0
 
 *版本: 2.0*
 
+> **状态：** 架构设计基线（v2.0）。接口与部署细节以[接口清单](zh/ENDPOINTS.md)（[English](en/ENDPOINTS.md)）、[API 参考](zh/编排中心API参考.md)和[存储与多实例部署](zh/存储与多实例部署.md)为准；本文保留设计背景与取舍，不逐项复制实时路由表。
+
 ## 1. 系统架构总览
 
 ```mermaid
@@ -115,11 +117,11 @@ PreFlow (人工SOP模板)
 PSOP (可执行工作流)
   │  id, name, description, created_at, steps[], related_preflow, user_intent, tags
   │
-  │  Step { name, type: ALL_SUCCESS|ANY_SUCCESS,
+  │  Step { name, type: AllSuccess|AnySuccess|SelfLoop,
   │         layer: int, context_from: ["*"|step_name],
   │         subtasks[Task], next[JumpCondition] }
   │
-  │  Task { task_id, description, agent, skill, status }
+  │  Task { task_id, description, agent, skill, status, binding, role_version, binding_group }
   │  JumpCondition { step, condition }
   │
   ▼
@@ -135,7 +137,7 @@ ExecutionRecord (执行记录)
 - **Layer 0**: 执行层（叶子Agent），仅依据自身任务描述执行，无上游上下文依赖
 - **Layer >= 1**: 聚合层，通过 `context_from` 指定依赖的前驱步骤，接收上游步骤的输出作为上下文中做综合分析
 - `context_from: ["*"]` 表示接收所有前驱（含间接）的输出
-- Host Agent（执行宿主）在执行时递归收集前驱输出，粗估截断至 ~6000 tokens
+- Host Agent（执行宿主）在执行时递归收集前驱输出并注入上下文；当前实现没有按 token 数硬截断，实际注入量由前驱输出与 workflow-engine 上下文组装决定
 
 ---
 
@@ -179,8 +181,9 @@ Host Agent（执行宿主）是工作流执行的宿主，集成 `workflow-engin
 3. 加载 Agent Cards → 调注册中心获取可用 Agent 列表
 4. 创建 ControlPoint → on_task / on_self_task / on_route / on_negotiation
 5. execute_psop → workflow-engine SDK 驱动 DAG 遍历
-   ├─ ALL_SUCCESS: asyncio.gather 并行执行
-   ├─ ANY_SUCCESS: asyncio.as_completed 首个成功即返回
+   ├─ AllSuccess: asyncio.gather 并行执行
+   ├─ AnySuccess: asyncio.as_completed 首个成功即返回
+   ├─ SelfLoop: 由宿主本地处理
    ├─ 条件路由: LLM 路由决策 (JumpCondition)
    └─ 上下文聚合: 根据 context_from 收集上游输出
 6. 事件回流 → SDK 事件编码为 A2A-T TaskUpdate → 编排中心 → 前端 SSE
@@ -206,13 +209,15 @@ Host Agent（执行宿主）将每个 SDK 事件编码为 A2A-T `TaskStatusUpdat
 
 `persistence_mode` 选择 file、postgresql 或 mysql。`HandlerRegistry` 按操作和后端分发；SQL 连接由实例级数据库上下文及连接池管理，不是每次请求直接建连接。新增后端需实现并注册操作处理器、连接 profile、驱动与迁移，并验证操作覆盖，不能只新增一个模式字符串。
 
-file 使用 WorkflowStorage 与原子 JSON 写入；SQL 保存 PSOP 与执行记录。PreFlow/方案包仍使用文件资源，不能因为选择 SQL 就推断所有资源都进入数据库。连接配置与密码引用见 [数据库配置](database-configuration.md)。
+file 使用 WorkflowStorage、原子 JSON 写入与提交日志；SQL 保存 PSOP、执行记录与用户，并通过 `orchestration_documents` 承载运行期新增对象。`persistence_mode` 统一覆盖 PreFlow、方案包解析记录与关联、沙箱报告/模板及持久任务/事件；内置模板仍是 `samples/` 中的只读资源，原始 PDF 仍是临时解析输入。连接配置与密码引用见 [数据库配置](database-configuration.md)。
 
 ### 4.2 启动与失败边界
 
 在绑定端口前验证所选 profile、驱动及存储就绪；失败拒绝启动，不静默切换到 file。数据库上下文在服务关闭时清理，实例间不共享全局连接配置。环境覆盖在内存中生效，不改写私有配置文件。
 
 ### 4.3 数据库表结构
+
+以下类型与长度对应 PostgreSQL schema（迁移脚本定义）；MySQL 的 id/psop_id 长度和内容列类型不同，详见 [MySQL 持久化配置](zh/MySQL持久化配置.md)。完整字段以迁移脚本和存储实现为准。
 
 **psop 表**:
 
@@ -236,11 +241,15 @@ file 使用 WorkflowStorage 与原子 JSON 写入；SQL 保存 PSOP 与执行记
 | `step_count` | INTEGER | DEFAULT 0 |
 | `record_content` | TEXT | JSON 序列化的完整 ExecutionRecord |
 
+运行期新增的 PreFlow、方案包关联、沙箱文档和持久任务由 `orchestration_documents` 与显式事务门禁表承载；完整字段以迁移脚本和存储实现为准。
+
 ---
 
 ## 5. API 层设计
 
 ### 5.1 内部 API (`/rest/v1/orchestrate`)
+
+下表按设计分组列出主要路由；随服务 OpenAPI 校验的完整方法/路径见[接口清单](zh/ENDPOINTS.md)。
 
 | 方法 | 路径 | 功能 |
 |------|------|------|
@@ -270,6 +279,8 @@ file 使用 WorkflowStorage 与原子 JSON 写入；SQL 保存 PSOP 与执行记
 | GET / DELETE | `/sandbox/verifications/{verification_id}` | 沙箱验证/模板，契约见 API 第 8 节 |
 | GET | `/sandbox/verifications/{verification_id}/events` | 沙箱验证/模板，契约见 API 第 8 节 |
 | GET / PUT | `/sandbox/templates/{workflow_id}` | 沙箱验证/模板，契约见 API 第 8 节 |
+| GET / PUT | `/auth/plugins` | Portal 插件偏好：按账号保存 `disabled_plugins`，仅影响界面展示 |
+| GET / POST | `/registry/{resource}` | 注册中心白名单代理；管理操作需管理员 |
 
 工作台意图生成在 PSOP 保存成功后返回结果。存储不可用时返回 HTTP 503。
 PDF 上传的 multipart `binding` 缺省或为空时使用 `instance`。
@@ -281,24 +292,29 @@ PDF 上传的 multipart `binding` 缺省或为空时使用 `instance`。
 | POST | `/orchestrate/sop` | SOP 编排（JSON 文本或文件上传），返回一份 PSOP |
 | POST | `/orchestrate/intent` | 意图编排 |
 | POST | `/orchestrate/search` | 按意图搜索工作流 |
-| POST | `/orchestrate/execute` | 自动编排 + 执行 SSE |
+| POST | `/orchestrate/execute` | 按意图检索并执行已有 PSOP（SSE），不自动生成 |
 | GET | `/orchestrate/execute/{id}` | 按 ID 执行 SSE |
 | GET | `/orchestrate/psop/{id}` | 获取 PSOP 详情 |
+| GET | `/orchestrate/psop/{id}/bpmn` | 导出 PSOP 的 BPMN |
 | GET | `/executions` | 列出所有执行记录 |
 | GET | `/executions/{id}` | 获取执行结果 |
+| GET | `/executions/{id}/events` | 分页读取执行事件 |
+| POST | `/execution-events` | 宿主上报执行事件（CloudEvents） |
+| POST | `/auth/token` | 账号登录并签发 Bearer Token |
+| POST | `/auth/logout` | 撤销 Bearer Token |
 
 ### 5.3 中间件栈
 
 | 中间件 | 作用 |
 |--------|------|
-| CORS | 允许所有来源（开发环境） |
+| CORS | 默认允许所有来源但不允许带凭据；设置 `CORS_ORIGINS` 后按白名单并允许凭据 |
 | ConnectionLimitMiddleware | 限制并发连接数 |
 | TimeoutMiddleware | 请求总超时控制（SSE 端点跳过） |
 | logging_middleware | 请求/响应日志 + request UUID |
 | security_middleware | URL 长度 + Body 大小检查 |
-| RateLimiter | 基于 IP 的每端点速率限制 |
+| RateLimiter | 基于客户端 IP 的移动窗口限流（MovingWindowRateLimiter）；登录接口按分钟单独限流 |
 
-每个 API 端点均配置 `anyio.Semaphore` 并发控制 + `RateLimiter` 速率限制。
+业务端点按路由配置 `anyio.Semaphore` 并发控制与移动窗口限流；SSE、探活及上报等入口有各自的豁免或专用策略。
 
 ### 5.4 Legacy 路由
 
@@ -387,9 +403,9 @@ etc/config/models.yaml  (LLM 模型定义；已 gitignore，复制 models.yaml.e
 ## 8. 关键设计决策
 
 1. **分层上下文传播**（`layer` + `context_from`）——Layer 0 步骤独立执行，Layer >= 1 步骤通过 `context_from` 声明依赖的前驱步骤，Host Agent（执行宿主）自动收集上游输出注入为上下文。`context_from: ["*"]` 表示接收所有前驱（含间接）输出。
-2. **插件式存储**（`HandlerRegistry`）——通过 `InterfaceType` 枚举 + `persistence_mode` 配置分发操作到 file、PostgreSQL 或 MySQL handler，新增存储后端实现 handler 接口并注册即可。
-3. **PSOP DAG 模型**——`Step` 包含 `subtasks`（并行任务列表）、`type`（`ALL_SUCCESS` / `ANY_SUCCESS` 执行模式）、`next`（条件跳转列表）。`JumpCondition` 支持声明式转发和 LLM 动态路由两种方式。
-4. **SSE 流式推送**——Host Agent（执行宿主）通过 workflow-engine SDK 产出事件，编码为 A2A-T TaskUpdate metadata；OrchestrationEngine 从流式响应中提取 `__sdk_event__` 并 yield 为 `text/event-stream`。执行记录仅保留最多 1000 条事件尾部，超限在 events 数组前增加 events_truncated 标记事件与丢弃数量；execution_history 可能为空，不能保证完整回放。
+2. **插件式存储**（`HandlerRegistry`）——通过 `InterfaceType` 枚举 + `persistence_mode` 配置分发操作到 file、PostgreSQL 或 MySQL handler；在已支持的持久化模式内可注册/覆盖 handler。新增未内置的独立存储后端还需扩展持久化后端与连接支持，不能只注册 handler。
+3. **PSOP DAG 模型**——`Step` 包含 `subtasks`（并行任务列表）、`type`（`AllSuccess` / `AnySuccess` 执行模式，`SelfLoop` 表示由宿主本地处理的步骤）、`next`（条件跳转列表）。`JumpCondition` 支持声明式转发和 LLM 动态路由两种方式。
+4. **SSE 流式推送**——Host Agent（执行宿主）通过 workflow-engine SDK 产出事件，编码为 A2A-T TaskUpdate metadata；OrchestrationEngine 从流式响应中提取 `__sdk_event__` 并 yield 为 `text/event-stream`。执行记录仅保留最多 1000 条事件尾部，超限在 events 数组前增加 events_truncated 标记事件与丢弃数量；转发层按步骤事件汇总 execution_history，但受事件队列/截断影响，不能保证完整回放。
 5. **Prompt 工程**——PSOP 生成、意图检索、LLM 路由决策均使用结构化 JSON schema 约束输出格式，配合 few-shot 示例减少自由格式偏差。
 6. **原子写入**——文件持久化使用 `tempfile.mkstemp` + `os.replace` 确保写入过程不产生半写文件。
 7. **全链路 async**——Subtask 在Host Agent（执行宿主）中通过 `asyncio.gather` / `asyncio.as_completed` 并行执行，LLM 调用通过 `run_in_executor` 包装避免阻塞事件循环。

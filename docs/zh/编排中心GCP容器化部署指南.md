@@ -1,6 +1,4 @@
 <!--
-
-> 历史方案，当前镜像不支持：以下步骤未适配账号首次引导、完整模型挂载、独立注册中心身份与 Secret Manager。`deploy-all.ps1` 已在云操作前拒绝执行。请使用当前 [Helm/Compose 部署契约](https://github.com/project-openan/openan-installation/blob/main/containerized/TRANSPORT_DEPLOYMENT.md)，不能将旧指南作为已验收的现行 GCP 部署步骤。
 Copyright (c) 2026 Huawei Technologies Co., Ltd.
 All Rights Reserved.
 
@@ -19,7 +17,11 @@ SPDX-License-Identifier: Apache-2.0
    under the License.
 -->
 
+> **历史方案，当前镜像不支持：** 以下步骤未适配账号首次引导、完整模型挂载、独立注册中心身份与 Secret Manager。`deploy-all.ps1` 已在云操作前拒绝执行。请使用当前 [Helm/Compose 部署契约](https://github.com/project-openan/openan-installation/blob/main/docs/zh/TRANSPORT_DEPLOYMENT.zh.md)，不能将旧指南作为已验收的现行 GCP 部署步骤。
+
 # 编排中心 - Google Cloud Platform 容器化部署指南
+
+> English version: [English](../en/Orchestration%20Center%20GCP%20Containerized%20Deployment%20Guide.md)
 
 本指南帮你**一步一步**把编排中心服务部署到 Google Cloud Platform，无需任何技术背景。
 

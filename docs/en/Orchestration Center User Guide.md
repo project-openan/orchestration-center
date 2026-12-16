@@ -18,6 +18,8 @@ SPDX-License-Identifier: Apache-2.0
 -->
 # Orchestration Center User Guide
 
+> 中文版本：[中文](../zh/%E7%94%A8%E6%88%B7%E6%8C%87%E5%8D%97.md)
+
 ## 1. Feature Introduction
 
 The Orchestration Center is a visual orchestration platform for multi-agent collaboration. It supports defining invocation relationships and execution flows between Agents through a graphical workflow designer. The backend uses a Python framework to parse workflows and drive Agent collaboration, helping users efficiently build, manage, and run complex Agent collaboration workflows.
@@ -35,7 +37,7 @@ The following REST API endpoints are exposed externally:
 
 - **SOP Orchestration API**: Generate PSOP workflows based on natural language SOP text or PDF/TXT/MD files.
 - **Intent Orchestration API**: Automatically plan and generate executable PSOP workflows based on natural language intent descriptions.
-- **Search and Execute by Intent API**: Select an existing PSOP by task description and execute it via SSE. The default Host reports SSE `error` on no match; this endpoint does not generate workflows. Generate and save a new workflow through the intent orchestration API first, then execute its returned ID.
+- **Search and Execute by Intent API**: Select an existing PSOP by task description and execute it via SSE. The center reports SSE `error` on no match (it does not forward the raw intent); this endpoint does not generate workflows. Generate and save a new workflow through the intent orchestration API first, then execute its returned ID.
 - **Specified PSOP Execution API**: Execute a known workflow by PSOP ID, returning SSE streaming execution progress.
 - **Agent List Query API**: Retrieve all available Agents in the system and their skill information.
 - **Execution Result Query API**: Query the execution result of a workflow by execution ID.
@@ -43,13 +45,14 @@ The following REST API endpoints are exposed externally:
 ### 1.3 Highlight Features
 
 - **Visual Orchestration**: Provides a graphical workflow designer. Design Agent collaboration workflows by dragging, dropping, and connecting — no coding required.
-- **Multi-Mode Generation**: Supports three workflow creation methods: PDF import, manual orchestration, and natural language generation, accommodating different user preferences.
+- **Multi-Mode Generation**: Supports three workflow creation methods: PDF import, Graph Builder, and natural language orchestration, accommodating different user preferences.
+- **Generation Modes**: Intent and PDF/SOP generation support Role binding (default) and Instance binding; role binding depends on the configured role catalog. See [Role Binding Pilot](Role%20Binding%20Pilot.md).
 - **Intelligent Retrieval**: Retrieve historical workflows based on natural language intent, enabling quick reuse of existing processes.
 - **Real-Time Streaming Execution**: Push execution progress in real time via SSE for frontend display and issue troubleshooting.
 
 ### 1.4 Implementation Principles
 
-For the core workflow of the Orchestration Center, see: [OpenAN Quick Start, Section 3.1.4  Core Process Verification](https://github.com/project-openan/docs/blob/main/en/quick_start.md#314-core-flow-verification).
+For the core workflow of the Orchestration Center, see: [OpenAN Quick Start, Section 3.1.4 Core Flow Verification](https://github.com/project-openan/docs/blob/main/en/quick_start.md#314-core-flow-verification).
 
 ### 1.5 Relationship with Related Features
 
@@ -61,7 +64,7 @@ For the core workflow of the Orchestration Center, see: [OpenAN Quick Start, Sec
 
 ### 2.1 Prerequisites
 
-- **Node.js**: 20.19 or later
+- **Node.js**: 20.19+ (20.x) or >=22.12 (Vite 8 engines: `^20.19.0 || >=22.12.0`)
 - **Python**: 3.12 or later (for starting sample Agent services)
 
 ### 2.2 Starting the Service
@@ -85,7 +88,7 @@ The script's default configuration file is located at `etc/systemd/deploy.conf`.
 | INSTALL_DIR | /OpenA2A-T/orchestration-center | Service installation directory |
 | PYTHON_PATH | {INSTALL_DIR}/venv/bin/python3 | Python interpreter path |
 | SERVICE_NAME | orchestration-center | systemd service name |
-| INSTALL_DEPS | true | Whether to automatically install dependencies |
+| INSTALL_DEPS | false | Whether to automatically install dependencies (`etc/systemd/deploy.conf` defaults to `false`; the script's built-in fallback is `true`. Set it to `true` to run `pip install -r requirements.txt` during install; `--no-deps` only disables it explicitly) |
 
 2. Create a Virtual Environment
 
@@ -232,12 +235,7 @@ tail -f orchestrate.log
    ```
 #### 2.2.5 **(Optional) Use the One-Click Start Script**
 
-   Enter the `bin` folder under the project directory and run the script (this script automatically starts the frontend service and the sample Agent service):
-
-   ```bash
-cd {install_dir}/bin
-   ./start_samples.sh
-   ```
+   `bin/start_samples.sh` is currently unusable: it checks for the removed `samples/preflow_orchestrator_demo.py` and runs `python -m samples.start_agents_server` from inside `samples/`. Use the 2.2.4 command from the repository root to start sample Agents, and start the backend and frontend separately as described in 2.2.2 and 2.2.3.
 ## 2.3 Security Configuration
 
 The Orchestration Center supports multiple security configurations depending on your deployment scenario. Choose the appropriate level based on your environment.
@@ -410,14 +408,18 @@ If the server enables mutual TLS (`verify_client=true`), clients must additional
 
 ### Sandbox Verification
 
-Open a saved workflow, or an unsaved/imported editor workflow, and select sandbox verification.
-Choose success/error/delay/negotiation and configure Stub responses. Start the run and inspect the
+Open a saved workflow, or an editor workflow that has a workflow ID (imported from a template or
+solution package, or a saved workflow with unsaved edits), and select sandbox verification.
+New blank manual canvases have no workflow ID and must be saved before verification; role workflows
+do not support the sandbox (see 4.3). Choose success/error/delay/negotiation and configure Stub responses. Start the run and inspect the
 report, execution path, context trace, risks and Stub interactions; save reusable Stub templates
 when appropriate. Reports can be listed and deleted; deleting an active run cancels it first.
 
 A sandbox `pass` verifies structure and scheduling with Stubs, not real Agent business correctness.
-Reports, Stub templates, PreFlow and solution packages remain file-backed even in SQL mode:
-persist the data directory across container replacement. Formal execution records are separate.
+SQL mode stores reports, Stub templates, PreFlow and solution-package records in the selected
+database; built-in templates remain read-only release resources. File mode still requires a
+persistent data directory. Keep the matching data volume for your mode across container
+replacement. Formal execution records are separate.
 See the [complete internal API paths](./Orchestration%20Center%20API%20Reference.md#8-sandbox-verification-interfaces).
 
 ### 3.1 Prerequisites
@@ -432,8 +434,8 @@ See the [complete internal API paths](./Orchestration%20Center%20API%20Reference
 The Orchestration Center provides three workflow creation methods:
 
 - **PDF Import**: Parse workflow descriptions from PDF documents to automatically generate a workflow
-- **Manual Orchestration**: Visually define workflows by dragging Agent cards onto the canvas and connecting them
-- **Natural Language Generation**: Input a business intent description, and the backend automatically generates the corresponding workflow
+- **Graph Builder**: Build workflows in the role or instance editing palette according to the current generation mode: instance mode drags Agent cards, role mode drags approved roles/skills
+- **Natural Language Orchestration**: Input a business intent description, and the backend automatically generates the corresponding workflow
 
 When executing a workflow, the system pushes execution progress in real time via SSE (Server-Sent Events), allowing the frontend to display each Agent's request and response in real time.
 
@@ -442,6 +444,7 @@ When executing a workflow, the system pushes execution progress in real time via
 - PDF parsing accepts "5. Interaction Flow" and numbering variants such as "6. Interaction Flow". Keep the English topic title. See [SPG import and defaults](SPG%20Import.md).
 - Workflow IDs are automatically generated upon saving and do not support customization
 - Agents started by the sample script are for demo purposes only; production environments should connect to real Agent services
+- Role binding uses the approved `role_catalog_path` catalog for editing: users can add/delete role tasks, connect steps, and edit step names, task descriptions, roles and skills; instance tasks and `SelfLoop` cannot be added, unapproved skills are unavailable, and binding groups are preserved without an authoring UI. Mixed role/instance workflows have a read-only structure (role content and name, description and tags can be corrected when the catalog is available); role workflows whose exact catalog release is unavailable or empty are read-only. Role workflows do not support sandbox verification; execution requires the instance registry, scope and deployment admission described in the [Role Binding Pilot](Role%20Binding%20Pilot.md).
 
 ### 3.4 Operation Steps
 
@@ -464,27 +467,28 @@ When executing a workflow, the system pushes execution progress in real time via
 
 4. **View the Agent Library**
 
-   The left panel displays the full list of Agents. You can search and filter by Agent name or capability keywords. Click any Agent to view its detailed information in the right panel.
+   The top navigation has four tabs: **Registry Center**, **Orchestration Center**, **Execution Center** and **Skill Center**. In the **Registry Center** tab, the Agent Library lists all Agents; search and filter by name or capability keywords, and click an Agent to view its details in the right panel.
 
 5. **Create a New Workflow**
 
-   - Click the `+` button at the top of the left panel
-   - Select a creation method:
+   Switch to the top **Orchestration Center** tab. Its home page provides four entry cards: **SolutionPackage Import**, **Graph Builder**, **Natural Language Orchestration** and **Manage Workflows**.
+   Select a creation method:
 
      | Method | Operation Description |
      | --- | --- |
-     | PDF Import | Upload a PDF file; the system automatically parses and generates a PSOP |
-     | Manual Orchestration | Drag Agent cards from below onto the canvas and define the execution order by connecting them; click a connection to set jump conditions |
-     | Natural Language Generation | Input a business intent description; the backend automatically orchestrates and generates a PSOP |
+     | SolutionPackage Import | Upload a PDF file; the system parses, generates and saves a PSOP |
+     | Graph Builder | Drag Agent cards or approved roles/skills onto the canvas and define execution order by connecting them; click a connection to set jump conditions |
+     | Natural Language Orchestration | Input a business intent description; the backend automatically orchestrates, generates and saves a PSOP |
 
     **PDF Import:**
 
     Click the "SolutionPackage Import" option, select a PDF document to upload, and wait for the upload to complete.
-    After uploading, users can edit before saving.
+    After uploading, users enter the detail view and can move to editing when needed. See Generation Mode below for the editable scope.
 
     **Note:** Only SolutionPackage-type PDF files are supported for import. A SolutionPackage is a standard solution package document format defined by TM Forum for describing solutions and interaction flows in the telecommunications industry. Refer to the [TM Forum website](https://www.tmforum.org/search?contentType=Asset&pageIndex=1&searchTerm=an%20l4%20solution%20package) for relevant standard documents and examples.
 
-   **Manual Orchestration:**
+    **Graph Builder:**
+    The steps below describe **Instance binding** mode. When the top "Generation mode" is **Role binding**, step 1 becomes dragging a role task from the approved role/skill palette; the remaining connection, branch-condition and save steps are the same. Role tasks can edit their description, role and skill, and cannot add instance tasks or `SelfLoop`.
     - Step 1: Add Agent cards:
      Drag the desired Agent cards from the area below the interface onto the blank canvas area.
     - Step 2: Configure Agent skills:
@@ -498,31 +502,38 @@ When executing a workflow, the system pushes execution progress in real time via
     - Step 6: Save the workflow:
      After all configuration is complete, click the "Save" button at the top of the canvas to create or update the workflow.
 
-    **Natural Language Generation:**
+    **Natural Language Orchestration:**
 
-    Click the "Natural Language Orchestration" option, enter a natural language description in the pop-up input box, and click the "GENERATE" button.
-    The generated PSOP workflow will be displayed in the current window. It is in "Edit" state by default and can be saved directly or modified before saving.
+    Click the "Natural Language Orchestration" card, enter a natural language description in the pop-up input box, and click the "Generate" button.
+    The generated PSOP workflow appears in the current window in the edit view; it can be saved directly or modified before saving. See Generation Mode below for the editable scope.
+
+    **Generation Mode (Role binding / Instance binding):**
+
+    The "Generation mode" selector at the top of the interface defaults to "Role binding" and can be switched to "Instance binding". Graph Builder opens the role or instance editing palette according to the current mode. Role binding requires `role_catalog_path` (the bundled default is `spg-v1`); generation fails with a message when the catalog is unavailable. Pure role workflows are editable when their exact catalog release is available: users can add/delete role tasks, connect steps, and edit step names, task descriptions, roles and skills; instance tasks and `SelfLoop` cannot be added, draft and unapproved skills are unavailable, and binding groups are preserved without an authoring UI. Mixed role/instance workflows have a read-only structure (role content and metadata can be corrected when the catalog is available); when the exact catalog release is unavailable or empty, role workflows are read-only, original IDs remain visible and role/skill editing is disabled. Role workflows cannot use sandbox verification. Execution also requires the matching instance registry, authorization scope and `role_execution_mode=pilot` admission. See the [Role Binding Pilot](Role%20Binding%20Pilot.md) and the [REQ74 role execution contract](REQ74-role-execution.md).
 
 6. **Save the Workflow**
 
-   After completing orchestration, the system either auto-saves or manually triggers a save operation. The returned `workflow_id` can be used for subsequent retrieval and execution.
+   PDF import and natural language generation save automatically and return a `workflow_id`; for Graph Builder, click "Save" after configuring the workflow. The returned `workflow_id` is used for retrieval and execution.
 
 7. **View Existing Workflows**
 
-   All PSOPs are displayed in the left panel. Use the search box at the top to quickly find them by name. Click any PSOP to view its detailed information in the right panel.
+   Review saved PSOPs in "Manage Workflows" or the left list under "Orchestration Center", and use search to find them by name. Click any PSOP to view its details in the right panel.
 
 8. **Execute a Workflow**
-- Enter the user intent in the top input box;
-- Click the "Retrieve Workflow" button on the right;
-- Once the system retrieves the corresponding PSOP, the left panel will display that PSOP;
-- The center area will automatically display the workflow for that PSOP;
-- Click the "▶" button to the right of the PSOP in the left panel; the right side of the page will display the workflow execution process in real time.
+
+   Switch to the top **Execution Center** tab and open the **Workflow Execution** sub-tab. The left panel provides "Match", "History" and "Sandbox Reports" tabs:
+
+   - In "Match", enter a user intent (Fuzzy), or switch to "Exact" to search by workflow name and filters;
+   - Select the target PSOP in the left results; the center area displays its workflow, and SSE shows execution progress and results in real time;
+   - **Instance workflows**: click "Execute";
+   - **Role workflows**: in "Role execution arrangement", fill the scope (tenant, site, business object; leave all blank to use the server default scope) and click "Preview arrangement". Review each task's planned executor, qualified candidates and exclusion reasons; click a candidate to re-select manually, and the arrangement is re-previewed automatically. When the confirmation digest is valid and deployment admission has passed, click "Confirm & Execute". Changing scope or workflow makes the preview stale and requires another preview; confirmation is unavailable when role execution is not admitted locally. Without a usable key or admission, the center or Host returns or reports `ROLE_EXECUTION_NOT_ENABLED`/`ROLE_EXECUTION_NOT_ADMITTED` (see the [REQ74 contract](REQ74-role-execution.md));
+   - Review past runs under "History" and sandbox verification reports under "Sandbox Reports".
 
 ## 4. FAQ
 
-### 4.1 Why is the Agent library empty on the left after startup?
+### 4.1 Why is the Agent library empty after startup?
 
-**Symptom**: After entering the Orchestration Center interface, no Agents are displayed in the left Agent library.
+**Symptom**: After opening the Registry Center tab, the Agent Library displays no Agents.
 
 **Possible Causes**:
 
@@ -542,13 +553,17 @@ When executing a workflow, the system pushes execution progress in real time via
 
 **Possible Causes**:
 
-- No `chat` capability (needed for intent orchestration and PSOP generation) or `embed` capability (needed for semantic search) is configured, so the backend has no usable LLM
+- No `chat` capability is configured (needed for intent orchestration, PSOP generation and default semantic search); `embed` is only needed when `retrieval.vector.enabled=true`, and `rerank` when `retrieval.vector.rerank=true`
 - The environment variable named by a model entry's secret reference is not set
 
 **Solutions**:
 
-1. Copy `etc/config/models.yaml.example` to `etc/config/models.yaml` and add the `chat` and `embed` entries you need under `models:` (both `model` and `url` are required)
+1. Copy `etc/config/models.yaml.example` to `etc/config/models.yaml` and add the `chat` entry you need under `models:` (both `model` and `url` are required); add `embed`/`rerank` when vector recall is enabled
 2. Set the variable each entry names through `api_key_env` in the repository-root `.env` (never write secrets into the model file)
 3. Restart the Orchestration Center so the settings take effect; if it still fails, look for `No model configured for capability 'chat'` in the backend log
 
 See [Development Guide 4.2 LLM Module Configuration Guide](Orchestration%20Center%20Development%20Guide.md) and [`models.yaml.example`](../../etc/config/models.yaml.example) for the full field reference.
+
+### 4.3 Why can't I use sandbox verification for a role workflow, or edit it in some cases?
+
+Role workflows (the default "Role binding" mode) cannot use the instance sandbox: the editor toolbar button is disabled, and direct requests (including the detail-page entry) return HTTP 422 `ROLE_SANDBOX_NOT_SUPPORTED`. Role workflows are editable while their exact catalog release is available. When that release is unavailable or empty, the designer keeps original IDs visible and disables role/skill editing (Download design JSON remains available). Mixed role/instance workflows have a read-only structure; role content can be corrected when the catalog is available. To use the instance sandbox or freely author instance workflows, switch "Generation mode" to "Instance binding" and regenerate, or use Graph Builder in Instance binding mode. See the [Role Binding Pilot](Role%20Binding%20Pilot.md).

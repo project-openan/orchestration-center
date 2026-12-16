@@ -1,5 +1,7 @@
 # 编排中心测试代码覆盖检视报告
 
+> **历史报告（2026-09-21）**：以下覆盖率与测试数量来自旧工作区 `E:\Project\orchestration-center`，已不代表当前代码；当前覆盖率门禁（`fail_under = 95`）与执行方式见 `pyproject.toml` 和 `.github/workflows/ci.yml`。保留本文仅作历史记录。
+
 > 检视时间: 2026-09-21 | 代码库: `E:\Project\orchestration-center`
 
 ---

@@ -3,15 +3,21 @@ SPDX-License-Identifier: Apache-2.0 -->
 
 # MySQL 持久化配置
 
+> English version: [English](../en/MySQL%20Persistence.md)
+
 支持 **MySQL 8.0.19+**，集成 CI 使用 MySQL 8.4 LTS。不支持 MySQL 5.7 或 MariaDB。
 安装 `requirements.txt` 即包含 PyMySQL、DBUtils，不需要额外安装系统客户端库。
 
 ## 范围与边界
 
 在 `etc/conf/server.conf` 设置 `persistence_mode=mysql`，即可使用与 PostgreSQL 相同的
-数据库处理器：PSOP 工作流、执行记录、用户账号进入数据库。PreFlow、模板、方案包、
-沙箱会话和审计文件仍按现有方式保存在文件中；登录会话令牌仍在内存中，服务依然只支持
-单进程会话。切换存储类型不会自动迁移旧 JSON/PostgreSQL 数据，也不自动导入样例工作流。
+数据库处理器：PSOP 工作流、执行记录、用户账号进入数据库；PreFlow、方案包解析记录与工作流关联、
+沙箱报告/Stub 模板、持久任务与事件由 `orchestration_documents` 承载。内置模板仍是 `samples/`
+中的只读发布资源，原始 PDF 仍为临时解析输入，应用日志与审计日志仍写文件。SQL 模式登录会话
+保存在共享数据库（仅保存令牌摘要），重启后仍有效并可跨副本使用。切换存储类型不会自动迁移旧
+JSON/PostgreSQL 数据。单实例首次启动会创建表并幂等播种 19 个内置默认 PSOP；cluster 模式要求预先
+完成 schema 初始化并跳过启动播种，需另行准备或迁移默认库。文件模式的旧运行对象按[存储与多实例部署](存储与多实例部署.md)
+提供的迁移脚本迁移。
 
 数据库不存在时自动创建；启动时创建、检查表结构。仅首次创建数据库需要 CREATE DATABASE，
 预建数据库的账号需具备表 CREATE、ALTER（旧用户表升级）、SELECT、INSERT、UPDATE、DELETE。

@@ -1,6 +1,8 @@
 # REQ74 角色执行预览与执行接口契约（v1.0.0）
 
-> 本文件是 REQ74 角色化编排 v1.0.0 在 P0 阶段冻结的接口契约，记录 P0–P4 的最终实现形态。设计原则见[角色化编排实施方案](角色化编排实施方案.md)；验收状态见[角色化编排开发进度](角色化编排开发进度.md)。
+> 本文件是 REQ74 角色化编排 v1.0.0 在 P0 阶段冻结的接口契约，记录 P0–P4 的最终实现形态。设计与适用范围见[角色绑定技术试点](角色绑定技术试点.md)。当前服务提供的接口见[接口清单](ENDPOINTS.md)。
+
+[English](../en/REQ74-role-execution.md)
 
 ## 范围与设计原则
 
@@ -16,40 +18,71 @@
 
 只读预览。加载已保存模板、已批准目录、实例注册表与当前卡片，返回逐选择单元的诊断与（当全部单元可解析时）确认摘要。
 
-请求体（`RolePreviewBody`）：
+`RolePreviewBody` 必填 `psop_id`。其余字段可选，授权列表只能收窄范围。`task_overrides` 和 `group_overrides` 分别按任务 ID 和绑定组指定实例 ID。`tie_break` 可选 `error` 或 `instance_id`。示例中的标识与摘要仅用于说明结构，实际提交时请使用本次预览返回的摘要。
 
 ```json
 {
-  "psop_id": "已保存的角色工作流模板 ID（必填）",
-  "scope": "tenant/site/business_object，可选",
-  "authorized_instance_ids": ["实例子集；只能收窄服务端授权集"],
-  "task_overrides": {"task_id": "instance_id"},
-  "group_overrides": {"binding_group": "instance_id"},
-  "tie_break": "error | instance_id"
+  "psop_id": "line-diagnosis",
+  "scope": "tenant/site/line",
+  "authorized_instance_ids": [
+    "node-1"
+  ],
+  "task_overrides": {},
+  "group_overrides": {},
+  "tie_break": "error"
 }
 ```
 
-响应 `data`（`RolePreviewResponse`）：
+以下为成功预览返回的 `data`（`RolePreviewResponse`）。如出现 `AMBIGUOUS_BINDING`，应先改选并重新预览，不能带着未解决的冲突执行。
 
 ```json
 {
-  "psop_id": "...", "psop_name": "...",
-  "template_fingerprint": "...", "catalog_version": "...",
-  "config_version": "...", "policy_version": "...",
-  "execution_scope": "t/s/b", "caller_id": "中间件认证身份",
-  "units": [{
-    "unit_id": "task:<task_id> | group:<binding_group>",
-    "binding_group": null,
-    "task_ids": ["..."],
-    "required_skills": [{"task_id": "...", "role_id": "...", "role_version": "...", "skill_id": "..."}],
-    "current_selection": {"instance_id": "...", "agent_name": "...", "priority": 1, "selection_reason": "..."},
-    "candidates": [{"instance_id": "...", "agent_name": "...", "priority": 1}],
-    "exclusions": [{"instance_id": "...", "reasons": ["SKILL_GAP"]}, {"instance_id": null, "reasons": ["NOT_AUTHORIZED"]}]
-  }],
-  "issues": [{"code": "AMBIGUOUS_BINDING", "message": "...", "task_ids": ["..."], "binding_group": null}],
+  "psop_id": "line-diagnosis",
+  "psop_name": "Line diagnosis",
+  "template_fingerprint": "a5e304bca5e304bca5e304bca5e304bca5e304bca5e304bca5e304bca5e304bc",
+  "catalog_version": "1",
+  "config_version": "1",
+  "policy_version": "1",
+  "execution_scope": "tenant/site/line",
+  "caller_id": "operator",
+  "units": [
+    {
+      "unit_id": "task:diagnose",
+      "binding_group": null,
+      "task_ids": [
+        "diagnose"
+      ],
+      "required_skills": [
+        {
+          "task_id": "diagnose",
+          "role_id": "diagnostic",
+          "role_version": "1",
+          "skill_id": "check-line"
+        }
+      ],
+      "current_selection": {
+        "instance_id": "node-1",
+        "agent_name": "Line Agent",
+        "priority": 1,
+        "selection_reason": "highest_priority"
+      },
+      "candidates": [
+        {
+          "instance_id": "node-1",
+          "agent_name": "Line Agent",
+          "priority": 1
+        }
+      ],
+      "exclusions": []
+    }
+  ],
+  "issues": [],
   "can_execute": true,
-  "resolution_fingerprint": "64 位十六进制（全部单元可解析时才有）",
-  "execution_admission": {"allowed": true, "reasons": []}
+  "resolution_fingerprint": "e21a3c706ac246f1e21a3c706ac246f1e21a3c706ac246f1e21a3c706ac246f1",
+  "execution_admission": {
+    "allowed": true,
+    "reasons": []
+  }
 }
 ```
 
@@ -57,14 +90,21 @@
 
 ### POST /rest/v1/orchestrate/role-execution/execute
 
-确认后执行，SSE 响应（与 legacy GET 条目同一事件流）。`RoleExecuteBody` 在预览请求字段之上追加：
+确认后执行，SSE 响应（与 legacy GET 条目同一事件流）。`RoleExecuteBody` 复用预览字段，必须追加 `confirm_fingerprint`（64–128 个字符）。可选字段为 `user_intent`（默认取模板名或 ID）、`lang` 和 `target_agent`。工作流声明或唯一 SelfLoop 推导的宿主优先于回退目标。
 
 ```json
 {
-  "user_intent": "运行期意图（可选，缺省取模板名）",
-  "target_agent": "目标 Host Agent 名称（可选，缺省取服务端配置）",
-  "lang": "zh | en（可选）",
-  "confirm_fingerprint": "来自新鲜预览的确认摘要（必填，64–128 字符）"
+  "psop_id": "line-diagnosis",
+  "scope": "tenant/site/line",
+  "authorized_instance_ids": [
+    "node-1"
+  ],
+  "task_overrides": {},
+  "group_overrides": {},
+  "tie_break": "error",
+  "user_intent": "Check the line",
+  "lang": "en",
+  "confirm_fingerprint": "e21a3c706ac246f1e21a3c706ac246f1e21a3c706ac246f1e21a3c706ac246f1"
 }
 ```
 

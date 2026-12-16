@@ -2,14 +2,24 @@
 
 宿主通过 HTTPS POST 上报，中心确认数据库事务后返回。页面通过已有执行记录接口查询，或使用只读事件分页与 SSE。每次运行有独立的 UUIDv4 `execution_id`，任务结果按运行 ID、任务 ID 和尝试次数归集。
 
+[English](psop-execution-reporting-en.md) · [API 参考](../zh/编排中心API参考.md)
+
 ## 接入配置
 
-编排中心通过 `OPENAN_EXECUTION_HOSTS` 启用上报入口。配置值是独立来源、令牌环境变量与 PSOP 授权范围的 JSON 映射。例子里的每个宿主令牌应独立生成，至少 32 字节，由部署环境注入。`psop_ids` 为已授权 ID 列表，显式使用 `["*"]` 表示授权同一中心的全部 PSOP。
+### 复用中心身份
+
+中心外部认证使用 `user` 或 `custom` 模式且能识别调用主体时，可沿用加载 PSOP 的身份。无需另设上报 URL 或独立令牌。以 `GET /api/v1/orchestrate/psop/{psop_id}` 返回的 `revision` 和 `execution_reporting_source` 为准。无可用修订或身份时，自动上报降级，执行继续。单独持有静态读取令牌不保证获得上报身份。
+
+Python 宿主在启动时创建 `CenterExecutionReporting(center_url, auth)`，每次选择工作流后传入 `execute_psop(..., reporter=reporting.for_psop(workflow))`。在停机时用 `await asyncio.to_thread(reporting.close)` 释放。中心会话默认允许可读摘要。Java 接入见下文。
+
+### 独立宿主令牌
+
+独立令牌路径通过 `OPENAN_EXECUTION_HOSTS` 配置。配置值是独立来源、令牌环境变量与 PSOP 授权范围的 JSON 映射。例子里的每个宿主令牌应独立生成，至少 32 字节，由部署环境注入。`psop_ids` 为已授权 ID 列表，显式使用 `["*"]` 表示授权同一中心的全部 PSOP。
 
 ```json
 {
-  "urn:openan:host:spn-workbench": {
-    "token_env": "SPN_WORKBENCH_OBSERVATION_TOKEN",
+  "urn:openan:host:independent": {
+    "token_env": "INDEPENDENT_HOST_TOKEN",
     "psop_ids": ["fault-diagnosis"]
   }
 }
@@ -17,8 +27,11 @@
 
 当前读授权沿用中心和 Portal 的单域访问模型。启用前应确保这些现有会话和外部查询主体可访问该域的执行历史。机机入口使用 `OPENAN_EXECUTION_HOSTS` 中配置的宿主令牌，不能以另一宿主的 `source` 上报。账号/自定义认证模式下沿用中心现有的单域访问模型（目录当前由已认证调用方共享），PSOP 级可见范围与上报授权由后续权限管理统一实施。`OPENAN_EXECUTION_BATCHES_PER_SECOND` 默认为每宿主、每进程 20 批/秒。TLS 在反向代理终止时，需要把代理地址加入 `forwarded_allow_ips` 并转发 `X-Forwarded-Proto`，否则上报会按非 HTTPS 拒绝。
 
-- Python 宿主用同一进程的 `ExecutionReporter(...)`，并向 `execute_psop(..., reporter=reporter)` 传入。在内置宿主进程中也可配置 `OPENAN_CENTER_EVENTS_URL`、`OPENAN_EXECUTION_TOKEN`、`OPENAN_EXECUTION_SOURCE`、`OPENAN_EXECUTION_SPOOL` 和独立的 `OPENAN_PSOP_ACCESS_TOKEN`。应装载含该 API 的 Python SDK 版本。
-- Java 宿主创建一个 `ExecutionReporter`，使用 `ExecutePsop.builder().reporter(reporter)`，在宿主关闭时关闭 reporter。Spring Workbench 读取同一组上报环境变量。Java 和 Python 都需要每进程专属的持久化缓冲目录，默认容量 256 MiB，并为开始、终态与缺口保留空间。
+- 直接构造 `ExecutionReporter` 的宿主自行提供端点、来源、令牌和持久目录。内置 Python Host 走这条路径时使用 `OPENAN_CENTER_EVENTS_URL`、`OPENAN_EXECUTION_TOKEN`、`OPENAN_EXECUTION_SOURCE`、`OPENAN_EXECUTION_SPOOL`，按需另设 PSOP 读取凭据。低层上报器与自动会话的采集默认值不同。
+- 多进程并行复用中心身份时，使用各自稳定的 `OPENAN_EXECUTION_INSTANCE` 或独立的持久目录。不要抢占其他进程的锁。
+
+### 快照与兼容派发
+
 - 宿主从既有 PSOP 读取接口获取 `revision` 和定义。中心保存、发布或启动回填时建立不可变快照，普通读取保持只读。定义存在而快照暂不可用时，响应仍返回定义并以 `revision: null` 表明暂不能上报。可用 `?revision=<revision>` 查询历史版本。
 - 兼容派发优先使用已加载 PSOP 声明的宿主，旧定义可从唯一的 `SelfLoop` 宿主推导，缺少声明时由调用方指定。目标必须声明支持中心快照派发的宿主能力。Java Spring Workbench 通过独立 Task-T 入口执行并主动上报。内置 Python Host 同时启用上报与中心兼容派发时，在中心和 Host 进程配置相同的 `OPENAN_CENTER_DISPATCH_KEY`，长度至少 32 字节。Host 验证请求与中心执行记录绑定的签名后，由中心负责记账。
 
@@ -38,7 +51,7 @@
 
 `task.progressed` 用受控标签表达协商与智能体交互阶段。中心兼容旧时间线事件名，宿主的默认采集不发送原始提示词、协商内容或 A2A 报文。
 
-Spring Workbench 默认只记录状态和标识。需展示结论时，设置 `OPENAN_EXECUTION_CONTENT=on`，并在 `OPENAN_EXECUTION_OUTPUTS` 中列出允许的输出键，使用逗号分隔。
+自动会话默认使用 `ContentCapture.summaries()`，可上传脱敏请求摘要、Agent 答复和宿主本地任务文本。只允许状态时，Java 显式提供 `ContentCapture.DISABLED`，Python 提供 `ContentCapture()`。结构化输出按允许的字段配置，和 OTLP 观测信号分开控制。
 
 相同来源、ID 与规范化事件再次提交为成功重复。终态先到时仍接受之前的未占用序号。对永久拒收的普通事件，SDK 可用独立的缺口事件代替该序号。中心保留缺失事实。更高序号不能越过已知终态。
 
@@ -51,21 +64,19 @@ Spring Workbench 默认只记录状态和标识。需展示结论时，设置 `O
 - 接收入站窗口默认七天。当前保留关闭和删除标记，实际事件删除及长期归档需要独立保留策略。
 - 这一阶段覆盖状态、结构化中间输出及脱敏时间线。附件上传、下载和对象保留随后通过统一存储接口接入。
 
-## 本地验证
+## Java SpringSpnDemo
 
-### Java SpringSpnDemo
+使用包含 `CenterExecutionReporting` 的 Java 主干构建。Maven Central 引擎 0.1.2 尚无该类。设置 `ORCH_URL`、`ORCH_USERNAME`、`ORCH_PASSWORD` 和必要的 `ORCH_CA_CERTS_PATH`。已有中心签发的令牌时可单独用 `ORCH_API_TOKEN`，不要与账号密码混用。
 
-中心以现有账号校验配置启动。将 `OPENAN_EXECUTION_HOSTS` 中的来源配置为授权 `psop_spn_cross_city_diagnosis`，例如 `{"urn:openan:host:spn-workbench":{"token_env":"SPN_WORKBENCH_OBSERVATION_TOKEN","psop_ids":["psop_spn_cross_city_diagnosis"]}}`，并注入令牌。文件模式下，仓库自带该 PSOP。若设置 `ORCH_WORKFLOW_STORAGE_DIR` 隔离联调数据，将定义复制到该目录下的 `workflow_storage/psop/`。数据库模式下，请在中心导入同一 PSOP。
+在线模式根据任务意图搜索，逐个加载并调用 `Workflow.declaredHost()` 核对声明或旧 SelfLoop 宿主。优先匹配 `Transport Workbench Agent`，其次考虑未声明宿主的候选，跳过属于其他宿主的定义。文件样例 `psop_spn_workbench_cross_city_diagnosis` 可用来准备测试数据，无需固定运行 ID 或工作流 ID。Java 使用同一中心身份与 TLS 派生上报端点。按日志的 `execution_id` 在执行中心查看步骤、任务和结果。
 
-在 Java Demo 进程设置 `ORCH_URL` 和中心读取凭据。将 `OPENAN_CENTER_EVENTS_URL` 指向同一中心的 `/api/v1/execution-events`，注入同一来源和上报令牌，并设置该进程专用的 `OPENAN_EXECUTION_SPOOL`。使用 HTTPS 和私有 CA 时，同时设置 `ORCH_CA_CERTS_PATH`。Demo 执行后，在**执行中心 → 执行记录**按日志中的 `execution_id` 查询。可查看工作流状态、步骤、各任务执行结果及时间线。默认采集任务结果状态，不上传诊断原文。
-
-自动化联调使用 SpringSpnDemo 的实际入口和本地模拟 OMC。启动具有独立空执行记录库的中心后，设置 `OPENAN_TEST_DEMO_CENTER_URL`、账号登录所获的 `OPENAN_TEST_DEMO_CENTER_SESSION`、`OPENAN_EXECUTION_SOURCE`、`OPENAN_EXECUTION_TOKEN`，以及可选的 `OPENAN_TEST_DEMO_CENTER_CA`。在 Java 仓库运行以下命令。
+在隔离的中心发布一条与投诉意图匹配的 SPN 工作流。宿主为 `Transport Workbench Agent`，三个任务依次对应 City1、City2 和本地汇总，任务引用为 `s0/t0`、`s1/t0`、`s2/t0`。工作流 ID 可变，测试会把本次检索选中的 ID 与中心记录逐一核对。设置 `OPENAN_TEST_DEMO_CENTER_URL`、`OPENAN_TEST_DEMO_CENTER_SESSION`，必要时设置 `OPENAN_TEST_DEMO_CENTER_CA`。在 Java 仓库执行以下命令。检查测试确实执行，未设 URL 时会跳过。
 
 ```powershell
 mvn -pl samples -am '-Dtest=SpringSpnDemoE2ETest#northboundDemoIsVisibleInCenterExecutionHistory' '-Dsurefire.failIfNoSpecifiedTests=false' test
 ```
 
-### 中心与 Python SDK
+## 中心与 Python SDK
 
 从编排中心运行 `python -m pytest tests/test_execution_observation.py -q`。测试环境装载包含 reporter 的 Python SDK 后，会通过真实本机 HTTP 路径验证同一 PSOP 的两次并行执行。设置 `ORCH_POSTGRESQL_OBSERVATION_TEST_CONFIG` 或 `ORCH_MYSQL_OBSERVATION_TEST_CONFIG` 可验证对应的真实数据库。各变量是连接参数 JSON，包含 `host`、`port`、`database`、`user` 和 `password`。请使用专用测试数据库。
 

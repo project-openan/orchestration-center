@@ -1,5 +1,7 @@
 # 模型配置
 
+> English version: [English](README_en.md)
+
 模型定义放在 `etc/config/models.yaml`，该文件被 Git 忽略——从
 [`models.yaml.example`](models.yaml.example) 复制一份开始。密钥不写在该文件里：
 字段填写的是**保存该值的环境变量名**。本地示例见

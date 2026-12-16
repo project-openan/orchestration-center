@@ -1,5 +1,7 @@
 # SPG import and default workflow library
 
+> 中文版本：[中文](../zh/SPG%E5%AF%BC%E5%85%A5.md)
+
 The 19 bundled solution packages and PSOPs are **planning examples**, not a
 self-contained business execution environment. `samples/agentcard/spg_an_l4_agents.yaml`
 is a planning capability catalog. Its loopback URLs are placeholders, not
@@ -20,7 +22,12 @@ The internal upload endpoint and external single-chapter parsing recognize
 `5. Interaction Flow` and numbering variants such as `6. Interaction Flow`.
 The last PDF page is included. Missing required flow chapters and model
 conversion errors fail explicitly; a failed upload does not create a package.
-The upload API creates the PreFlow; generating/saving the PSOP is a separate step.
+
+`POST /rest/v1/orchestrate/parse-pdf` parses, stores the solution-package record and returns a
+PreFlow; generation and saving the PSOP are separate steps. Designer PDF import, `/rest/v1/orchestrate/generate-psop` (`source=spg_pdf`)
+and the PDF mode of `/api/v1/orchestrate/sop` parse, generate and save the PSOP in one request
+(`generate-psop` also stores the package record first, and a failed model generation may leave that
+record behind; `/api/v1/orchestrate/sop` does not write a package record). `batch_spg_to_psop` exports generated artifacts first; without `--dry-run` it saves to the configured storage and verifies by reading back (`success`), while `--dry-run` only exports (`generated`).
 
 Configure chat in `etc/config/models.yaml` (or `LLM_CONFIG_FILE`), with secret
 references resolved from the environment / `.env`. Select file, PostgreSQL or
@@ -49,9 +56,11 @@ related network/energy-saving skill is not a substitute for the requested domain
 
 ## Defaults and upgrading installed examples
 
-All three supported persistence modes import missing defaults idempotently.
-Existing workflow IDs are never overwritten by startup seeding. The solution
-package links are examples: their presence does not prove Agent readiness.
+On single-instance startup, all three supported persistence modes import missing
+defaults idempotently. Existing workflow IDs are never overwritten by startup
+seeding. Cluster mode skips startup seeding, so prepare or migrate the defaults
+separately. The solution package links are examples: their presence does not
+prove Agent readiness.
 
 New installations receive 19 default PSOPs regenerated with a vision model.
 Solution packages retain their workflow IDs. Each example covers the actions

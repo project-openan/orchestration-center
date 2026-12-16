@@ -22,9 +22,9 @@ HTTP、HTTPS、是否验证客户端证书、业务认证与 AgentCard 签名是
 
 角色模板在编排中心统一解析，支持纯角色和角色/实例混合流程；同一实例承接多个任务时只冻结一张卡片。执行记录独立保存 `resolution_snapshot`、模板与整体指纹、候选及排除证据，不依赖有限长度的 SSE 事件历史，`final_psop` 单独表示最终任务状态。新增完整证据的信封使用 `role-pilot-v2`，不将旧 v1 信封当作包含完整证据的 v2 信封读取。
 
-`role_authorized_instances` 是服务端配置的部署级授权上限，请求只能缩小集合；未提供列表使用配置，显式空列表表示无授权，超出上限拒绝。此配置不提供逐用户实例/业务对象 ACL。`caller_id` 请求参数仅兼容接收，不作为可信身份；记录身份来自认证中间件。当前试点仅接纳单 HTTP+JSON 接口、无认证声明且无必需扩展的实例卡，不把可见性等同于完整调用前提通过。
+`role_authorized_instances` 是服务端配置的部署级授权上限，请求只能缩小集合；未提供列表使用配置，显式空列表表示无授权，超出上限拒绝。此配置不提供逐用户实例/业务对象 ACL。`caller_id` 请求参数仅兼容接收，不作为可信身份；记录身份来自认证中间件。角色候选可声明多个 HTTP+JSON 接口、认证声明与 required 扩展；派发前按[角色绑定技术试点](zh/角色绑定技术试点.md)校验扩展、凭据或 `AuthProvider` 与头合并，缺少可用凭据或存在不支持组合时拒绝。不把可见性等同于完整调用前提通过。
 
-Host 快照验证与冻结卡片接入尚未实现，因此解析成功仍返回 `ROLE_EXECUTION_NOT_ENABLED` 并记录失败，不实际派发角色执行副本。Host 同时拒绝角色绑定元数据及未解析角色任务。接通 Host 校验前没有通过配置开启角色派发的开关。
+Host 在创建业务传输前先执行部署准入（`role_execution_admitted`，先于签名校验）与派发证明校验（`verify_dispatch`），再从冻结数据重建选定卡片并执行角色工作流；拒绝发生在任何业务派发之前。角色执行默认关闭（`role_execution_mode=disabled`）；中心解析成功不等于已获准执行。Host 同时拒绝角色绑定元数据及未解析角色任务。
 
 自动执行先检索并加载模板；无匹配或无法加载均返回 `PSOP_NOT_FOUND`，不退回原始意图。内部 `/dispatch` 显式透传原始意图，不在中心检索模板；Host 仍禁止未解析角色任务。
 
@@ -32,7 +32,7 @@ Host 快照验证与冻结卡片接入尚未实现，因此解析成功仍返回
 
 公共工作流模板是只读发布资源，位于 `samples/workflow_templates/`，由镜像白名单明确打包；`/templates` 及导入接口从该目录读取，不依赖运行态 `data/`，因此挂载空数据卷也可以使用。旧版本的公共 `data/workflow_templates/` 随源码升级迁移到新目录；不会自动移动或删除部署现场的文件。若曾自行扩展旧目录模板，需要人工审查并迁入发布资源目录、重建镜像，不能期待旧数据卷覆盖内置模板。
 
-即使使用 MySQL/PostgreSQL，PreFlow、沙箱报告/Stub 模板、方案包仍为文件存储。容器部署必须持久化 `/opt/orchestration-center/data` 和 `/opt/orchestration-center/log`；SQL 不是这些文件的备份。Helm 的持久卷及升级迁移约定见打包仓库部署文档。
+`persistence_mode=mysql|postgresql` 同时承载 PSOP、执行记录、用户、PreFlow、方案包解析记录与工作流关联、沙箱报告/Stub 模板、持久任务与事件；内置模板仍是 `samples/workflow_templates/` 中的只读发布资源，原始 PDF 仍为临时解析输入。容器部署仍须持久化 `/opt/orchestration-center/data`（文件模式数据与执行观察 SQLite 等）和 `/opt/orchestration-center/log`；SQL 模式下 PreFlow、沙箱和方案包记录迁入所选数据库，具体边界与迁移步骤见[存储与多实例部署](zh/存储与多实例部署.md)。Helm 的持久卷及升级迁移约定见打包仓库部署文档。
 
 模型使用完整 etc/config/models.yaml，api_key_env/auth.*_env 引用 .env 或 Secret。LLM_CONFIG_FILE 可选择其他挂载；挂载优先于 chat-only 的环境生成，显式选择不存在的文件会拒绝。Compose 使用长格式 bind 并禁止自动创建缺失的模型/凭据文件为目录。
 
@@ -42,10 +42,10 @@ TLS bundle：server.cer、server_key.pem、cert_pwd、trust.cer。验证客户�
 
 服务端 `ORCH_ENABLE_HTTPS=true`、`ORCH_VERIFY_CLIENT=false`：仍是 HTTPS，但不要求调用方提供客户端证书。调用方使用 HTTPX/Requests 的 `verify=False`：仅关闭调用方对服务端证书及主机名的校验。两者可以同时设置，TLS 能建立；它们均不关闭业务鉴权。
 
-公开 API 在 auto 模式下先用登录账号获取 Token，再传 `Authorization: Bearer ...`；无/错/过期/已撤销 Token 返回 401。网页仍先登录、携带会话 Cookie。两者共用 `access_token_ttl`（默认 12 小时）与单进程内存会话库；重启后需重新登录，不支持多 worker/副本共享会话。登录接口共用每 IP 每分钟限流。此接口是自有账号登录，不宣称实现 OAuth2 授权服务器。`ORCH_CLIENT_VERIFY_SERVER=false` 是编排中心访问注册中心的出站开关，与入站 `ORCH_VERIFY_CLIENT` 不同。
+公开 API 在 auto 模式下先用登录账号获取 Token，再传 `Authorization: Bearer ...`；无/错/过期/已撤销 Token 返回 401。网页仍先登录、携带会话 Cookie。两者共用 `access_token_ttl`（默认 12 小时）。SQL 模式的会话保存在共享数据库（仅保存令牌摘要），重启后仍有效并可跨副本使用；文件模式为单进程内存会话库，重启后需重新登录，不支持多 worker/副本共享。登录接口共用每 IP 每分钟限流（默认 5 次；隔离 FIT 可设 `ORCH_LOGIN_RATE_LIMIT` 覆盖，见存储文档）。此接口是自有账号登录，不宣称实现 OAuth2 授权服务器。`ORCH_CLIENT_VERIFY_SERVER=false` 是编排中心访问注册中心的出站开关，与入站 `ORCH_VERIFY_CLIENT` 不同。
 
 若服务端启用 `ORCH_VERIFY_CLIENT=true`，调用方仅设置 `verify=False` 不能绕过客户端证书要求：仍需传合法客户端证书/私钥，否则 TLS 握手失败。HTTP、HTTPS、回环地址均需要账号登录，不提供本地免认证开关；`TESTING` 环境变量也不能关闭运行时认证。文件模式配置登录密码哈希，SQL 模式使用已有账号，只有空库首次启动才需要初始管理员口令。自签名开发可跳过服务端验证，生产应配置可信 CA。
 
 Linux 应用 UID=10001；只读挂载目录推荐 0700、文件 0600 或组内只读 0440/0640，不得世界可读或组可写。Kubernetes 模板以 subPath 挂载文件到受限镜像目录，Secret 更新需滚动重启。探针必须匹配证书 SAN；mTLS 探针另需客户端证书/私钥。/health 只报告最小健康，不返回业务列表，不能当作真实数据库/模型的持续业务验收。
 
-完整 MySQL/HTTP/HTTPS/Helm 配置见 openan-installation 的 containerized/TRANSPORT_DEPLOYMENT.md。上线前运行真正的镜像、数据库和代理链路验收，不以单元测试通过代替环境验证。
+完整 MySQL/HTTP/HTTPS/Helm 配置见 openan-installation 的 `docs/zh/TRANSPORT_DEPLOYMENT.zh.md`（英文：`docs/en/TRANSPORT_DEPLOYMENT.md`）。上线前运行真正的镜像、数据库和代理链路验收，不以单元测试通过代替环境验证。

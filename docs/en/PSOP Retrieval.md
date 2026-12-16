@@ -1,5 +1,7 @@
 # PSOP intent retrieval
 
+> 中文版本：[中文](../zh/PSOP%E6%A3%80%E7%B4%A2.md)
+
 The center resolves a user intent to a PSOP workflow (an AIOps scenario) and, when
 execution needs it, to the top N candidates. Two retrieval modes exist, selected by
 `retrieval.vector.enabled` in `etc/conf/server.conf`.
@@ -102,7 +104,7 @@ explicit `[]` from final selection means "no matching PSOP". Setting
 
 ## Measured cost
 
-Measured on the bundled 22-PSOP catalog with the chat model in `etc/config/models.yaml`:
+Measured on a 22-PSOP test catalog (the catalog size used for this measurement; the current default library has 19 SPG default PSOPs) with the chat model in `etc/config/models.yaml`:
 
 | Setup | Prompt | Latency |
 |---|---|---|

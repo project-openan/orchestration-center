@@ -21,7 +21,7 @@ SPDX-License-Identifier: Apache-2.0
 
 <p align="center">
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.12+-blue.svg" alt="Python"></a>
-  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-20.19+-green.svg" alt="Node.js"></a>
+<a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%5E20.19.0%20%7C%7C%20%3E%3D22.12.0-green.svg" alt="Node.js"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-orange.svg" alt="License"></a>
 </p>
 
@@ -66,21 +66,17 @@ sequenceDiagram
         Note over User, Reg: 2. Workflow Creation (3 modes)
         alt 2a. PDF Import
             User->>FE: Upload PDF
-            FE->>+BE: POST /rest/v1/orchestrate/parse-pdf
-            BE->>LLM: Parse chapters & tasks
-            LLM-->>BE: Structured preflow
-            BE-->>-FE: PreFlow JSON
-            FE->>BE: POST /rest/v1/orchestrate/generate-from-preflow
-            BE->>LLM: Generate PSOP from PreFlow
+            FE->>+BE: POST /rest/v1/orchestrate/generate-psop<br/>(source=spg_pdf, file, binding)
+            BE->>LLM: Parse chapters & generate PSOP
             LLM-->>BE: PSOP workflow
-            BE-->>FE: PSOP JSON
+            BE-->>-FE: PSOP JSON (saved)
         else 2b. Manual Drag & Drop
-            User->>FE: Drag agents, connect nodes, configure
+            User->>FE: Drag agents or roles, connect nodes, configure
             FE->>FE: Build workflow graph (React Flow)
         else 2c. Natural Language Intent
             User->>FE: Enter intent text
-            FE->>+BE: POST /rest/v1/orchestrate/generate-from-intent
-            BE->>Reg: Fetch AgentCards
+            FE->>+BE: POST /rest/v1/orchestrate/generate-psop<br/>(source=intent, binding)
+            BE->>Reg: Fetch AgentCards (instance mode only)
             Reg-->>BE: AgentCard[]
             BE->>LLM: Generate PSOP from intent
             LLM-->>BE: PSOP workflow
@@ -148,7 +144,7 @@ PSOP intent retrieval, the optional embedding recall switch and how it degrades:
 | Component | Requirement |
 |-----------|-------------|
 | Python | 3.12+ |
-| Node.js | 20.19+ |
+| Node.js | 20.19+ (20.x) or >=22.12 (Vite 8 engines: `^20.19.0 \|\| >=22.12.0`) |
 
 ### Install & Run
 
@@ -245,8 +241,9 @@ flowchart TB
 
     subgraph storage["Storage"]
         direction LR
-        file[("File JSON")]
+        file[("File JSON + SQLite observation")]
         pg[("PostgreSQL")]
+        mysql[("MySQL")]
     end
 
     subgraph agents["A2A Agents"]
@@ -261,6 +258,7 @@ flowchart TB
     domain --> engine
     engine --> file
     engine --> pg
+    engine --> mysql
     engine -->|"A2A-T Protocol"| wb["Host Agent<br/>(Leader · workflow-engine SDK)"]
     wb -->|"A2A Protocol<br/>+ A2A-T Negotiation"| a1
     wb --> a2
@@ -274,6 +272,8 @@ flowchart TB
 
 ## API Overview
 
+The complete, OpenAPI-checked method/path list is in the [endpoint inventory](docs/en/ENDPOINTS.md); the tables below summarize the main routes.
+
 ### External API (`/api/v1/*`)
 
 | Method | Endpoint | Description |
@@ -282,7 +282,7 @@ flowchart TB
 | `POST` | `/api/v1/orchestrate/intent` | Intent-based workflow orchestration |
 | `GET` | `/api/v1/orchestrate/psop/{id}` | Get PSOP workflow detail |
 | `POST` | `/api/v1/orchestrate/search` | Search workflows by natural language intent |
-| `POST` | `/api/v1/orchestrate/execute` | Auto-orchestrate + execute (SSE streaming) |
+| `POST` | `/api/v1/orchestrate/execute` | Select and execute an existing PSOP by intent (SSE). No generation |
 | `GET` | `/api/v1/orchestrate/execute/{id}` | Execute a known PSOP (SSE streaming) |
 | `GET` | `/api/v1/executions` | List execution records |
 | `GET` | `/api/v1/executions/{id}` | Get execution result |
@@ -295,9 +295,10 @@ flowchart TB
 | `GET` | `/workflows/{id}` | Get workflow detail |
 | `POST` | `/workflows` | Create workflow |
 | `DELETE` | `/workflows/{id}` | Delete workflow |
-| `POST` | `/parse-pdf` | Parse PDF SolutionPackage and extract PreFlow |
-| `POST` | `/generate-from-preflow` | Generate PSOP from PreFlow |
-| `POST` | `/generate-from-intent` | Generate PSOP from intent |
+| `POST` | `/generate-psop` | Unified generation entry: PDF via multipart `source=spg_pdf`; intent/PreFlow via JSON `source=intent` or `source=preflow` |
+| `POST` | `/parse-pdf` | Legacy-compatible PDF parse endpoint (extracts PreFlow) |
+| `POST` | `/generate-from-preflow` | Legacy-compatible PreFlow + AgentCards generation |
+| `POST` | `/generate-from-intent` | Legacy-compatible intent generation |
 | `POST` | `/retrieve-by-intent` | Retrieve workflow by intent |
 | `POST` | `/retrieve-topn-by-intent` | Retrieve top-N workflows by intent |
 | `GET` | `/agent-cards` | List available agent cards |
@@ -333,6 +334,8 @@ python -m samples.start_agents_server
 
 The Orchestration Center owns persisted PSOP data. When the UI dispatches a workflow, it passes a PSOP snapshot to the Host Agent in A2A metadata; direct intent execution falls back to the configured workflow repository.
 
+The sample policy keeps the Task-T lifecycle scoped to a single task, treats Authorization-T as a one-time operation, and keeps Notification-T channels independent of notification state: an active channel with heartbeats stays open until cancellation, abnormal EOF or host shutdown.
+
 ### Sandbox Verification
 
 Sandbox verification is separate from formal execution:
@@ -340,7 +343,7 @@ Sandbox verification is separate from formal execution:
 1. **Static checks** validate DAG structure, `context_from` ancestry, Agent/Skill matching, and Task-T/Negotiation-T declarations.
 2. **Stub execution** runs the real Workflow Engine scheduling path but replaces remote A2A calls with locally generated Stub responses.
 3. **Reports** record pass/warning/fail checks, execution path, context trace, Stub interactions, risks, and suggestions.
-4. **Editor snapshots** allow unsaved or imported workflows to be verified. A valid `psop` snapshot in the run request takes precedence over loading the workflow by ID.
+4. **Editor snapshots** allow imported workflows, or saved workflows with unsaved edits, to be verified by sending the current `psop`; a valid snapshot takes precedence over loading by ID. The toolbar entry requires a workflow ID, so save a new blank canvas first. Role workflows cannot use the instance sandbox and return HTTP 422 `ROLE_SANDBOX_NOT_SUPPORTED`.
 5. **Report language** follows the `zh` / `en` run request. Backend report text is loaded from `orchestrate/sandbox/locales`.
 
 A sandbox `pass` means workflow structure and engine scheduling were verified with Stub Agents. It does **not** prove that real Agents will produce correct business output.
@@ -355,7 +358,7 @@ The internal API (`/rest/v1/orchestrate/*`) is protected by token-based authenti
 
 **Database mode (`persistence_mode=postgresql` or `mysql`)**:
 
-- The plaintext password is sent to the backend over TLS and stored using versioned bcrypt hashes; legacy hashes are upgraded on successful login.
+- The password is sent to the backend with the login request (use HTTPS so it is encrypted in transit) and stored using versioned bcrypt hashes; legacy hashes are upgraded on successful login.
 - On an empty SQL user store, set `OC_ADMIN_INITIAL_PASSWORD` or `admin_initial_password_file` to create the first `admin`. No compiled-in password is used; existing users are never reset on restart.
 - Self-registration is disabled by default; explicitly set `auth.register.enabled=true` to enable it.
 - Passwords must be at least 8 characters and include at least two of: a digit, an uppercase letter, a lowercase letter, a special character. Enforced server-side (`common/util/password_util.validate_password_complexity`), not just in the UI.
@@ -402,7 +405,7 @@ The frontend sends the password as-is; the backend verifies its stored hash. Use
 
 A cookie only attaches to a **same-origin** request. Both shipped serving paths -- nginx in front of both in docker-compose, and the Vite dev server's own `/api/orchestrate` proxy for `npm run dev` -- put the frontend and this API on the same origin, so this is transparent. A manually-configured direct-IP deployment (frontend and backend on genuinely different origins) needs `CORS_ORIGINS` set to the frontend's exact origin (not the default `*`, which can't be combined with credentialed requests) for the cookie to work cross-origin at all.
 
-> **Session storage is single-process only.** Tokens live in an in-memory dict inside the running Python process. Running with multiple `uvicorn` workers, or multiple replicas behind a load balancer, will intermittently reject valid tokens -- a token minted by one worker isn't visible to another. Every process restart also logs out all active sessions (harmless in itself given the token TTL, but worth expecting). Both bundled launch paths (`orchestrate/start.py`) run single-process today, so this doesn't bite out of the box -- but if multi-worker or multi-replica deployment is ever needed, session storage must move to a shared backend (e.g. the same PostgreSQL database, or Redis) first.
+> **Session storage depends on persistence mode.** SQL modes (`postgresql`/`mysql`) store only token digests in the shared database: sessions survive a restart and are visible across replicas, and password changes, account deletion or explicit logout revoke them. File mode keeps sessions in a per-process memory dictionary and is therefore limited to a single writer process. Multi-worker or multi-replica deployments must use SQL mode; see [Storage and Multi-instance](docs/en/Storage%20and%20Multi-instance.md).
 
 Generate the password hash (file mode):
 ```bash
@@ -491,10 +494,13 @@ queries. Generic hosts can inject `OrchestrationWorkflowRepository(auth_provider
 OAuth2 provider. With no credentials, snapshot execution is still available;
 center lookups require authentication and fail with 401 when it is absent.
 
-This integration requires `workflow-exec-engine>=0.1.1,<0.2` and
-`a2a-t-sdk>=1.2.0,<2`. Until the corresponding SDK releases are published, install
-the reviewed local wheels into `.venv` before installing application requirements.
-An earlier 0.1.0/0.0.9 package does not contain this management-authentication API.
+This integration requires `workflow-exec-engine>=0.1.3,<0.2` and
+`a2a-t-sdk>=1.2.0,<2`, matching `pyproject.toml`. `a2a-t-sdk` 1.2.x is published on PyPI.
+`workflow-exec-engine` 0.1.3 is not published yet, so `requirements.txt` installs candidate
+commit `f5012af` from the project repository until that release exists. The current center
+imports `agent_card_name` from this engine SDK; the published 0.1.2 wheel does not provide
+it, so do not substitute an older wheel for this integration. The 0.1.0 and 0.0.9 packages
+do not contain the management-authentication API.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
@@ -507,6 +513,10 @@ An earlier 0.1.0/0.0.9 package does not contain this management-authentication A
 | `GET` | `/rest/v1/orchestrate/auth/users` | List all users (PostgreSQL/MySQL mode only) |
 | `DELETE` | `/rest/v1/orchestrate/auth/users/{username}` | Delete a user (admin cannot be deleted) |
 
+The Portal preference routes (`GET`/`PUT /rest/v1/orchestrate/auth/plugins`) and the
+allowlisted registry proxy (`GET`/`POST /rest/v1/orchestrate/registry/{resource}`) are listed
+in the [endpoint inventory](docs/en/ENDPOINTS.md).
+
 ## Configuration
 
 | Config File | Purpose |
@@ -515,10 +525,14 @@ An earlier 0.1.0/0.0.9 package does not contain this management-authentication A
 | `etc/conf/server.properties` | TLS ciphers, rate limiting, connection limits |
 | `etc/conf/db/postgresql.json` | PostgreSQL connection settings — gitignored; copy `etc/conf/db/postgresql.json.template` to get started (only needed for `persistence_mode=postgresql`) |
 | `etc/conf/db/mysql.json` | MySQL connection settings — gitignored; copy its `.template`, inject `MYSQL_PASSWORD`, or use environment-only configuration; see [MySQL persistence](docs/en/MySQL%20Persistence.md) |
-| `.env` | Local model settings and A2A-T SDK settings — gitignored; production should inject secrets through its environment |
+| `.env` | Local secrets and A2A-T SDK settings — gitignored; model definitions live in `etc/config/models.yaml`; production should inject secrets through its environment |
 | `etc/config/README_en.md` | LLM configuration guide |
 | `generate_selfsign_cert.py` | Self-signed certificate generator (RSA 3072) |
 | `workflow_engine.client.ssl_context` | Client-side SSL context factory for outbound HTTPS (provided by the workflow-engine SDK) |
+
+Database connections use the templates under `etc/conf/db/`; passwords are referenced from `.env` or the environment. See [Database configuration](docs/database-configuration.md). Legacy connection files are no longer runtime sources.
+
+FIT-only login override: set `ORCH_LOGIN_RATE_LIMIT=1000` to override `flowcontrol.ratelimit.login` (default five logins per IP per minute); invalid or non-positive values fall back to five. Keep this override out of production. See [Storage and Multi-instance](docs/en/Storage%20and%20Multi-instance.md).
 
 ## LLM configuration
 
@@ -542,7 +556,7 @@ LLM_CHAT_API_KEY=your-secret
 The keys under `models:` are the enabled capabilities — `chat`, `embed` and
 `rerank` are the built-in ones, and any other name works once a registered
 profile supports it. `model` and `url` are required; `provider` defaults to
-`openai`. For AOC signing set `provider: aoc_signed` and reference
+`openai_compatible` (`openai` is accepted as a legacy alias). For AOC signing set `provider: aoc_signed` and reference
 `app_key_env` / `app_secret_env` under `auth:`, plus any service-specific
 fields. `timeout`, `verify_ssl` and `enable_thinking` are optional. A reference
 to an unset variable fails the load, and a literal secret in the file is
@@ -592,12 +606,22 @@ The workflow engine does not initialize the retired A2A-T negotiation state mach
 
 ## Documentation
 
+[All guides](docs/README.md) · [Mounted endpoints](docs/en/ENDPOINTS.md) · [Host reporting and replay](docs/design/psop-execution-reporting-en.md)
+
 | Document | Description |
 |----------|-------------|
 | [User Guide](docs/en/Orchestration%20Center%20User%20Guide.md) | Features, scenarios, quick start, FAQ |
 | [API Reference](docs/en/Orchestration%20Center%20API%20Reference.md) | Full REST API specification |
 | [Developer Guide](docs/en/Orchestration%20Center%20Development%20Guide.md) | Custom handlers, LLM module, extension |
 | [Role Binding Pilot](docs/en/Role%20Binding%20Pilot.md) | Role dispatch contract, Host validation, policy context and technical limits |
+| [REQ74 Role Execution Contract](docs/en/REQ74-role-execution.md) | Preview/execute contract, fingerprint and admission gate |
+| [Execution Reporting and Replay](docs/design/psop-execution-reporting-en.md) | Host reporting, event replay and retention |
+| [Storage and Multi-instance](docs/en/Storage%20and%20Multi-instance.md) | Unified storage, SQL sessions and deployment limits |
+| [Durable Runs Assessment](docs/design/durable-runs-assessment.md) | Why standalone `/runs` routes are not exposed yet |
+| [Security Design](docs/design/security-design.md) | Historical security proposal (not current behavior) |
+| [Transport Configuration](docs/transport-runtime.md) | Transport, authentication and container boundaries |
+| [Database Configuration](docs/database-configuration.md) | Database connection profiles and secrets |
+| [System Design](docs/DESIGN.md) | Architecture design baseline |
 | [GCP Deployment Guide](docs/en/Orchestration%20Center%20GCP%20Containerized%20Deployment%20Guide.md) | Historical GCP guide — current one-click entrypoint is unsupported |
 | [Frontend README](workflow-designer/README.md) | Workflow Designer setup and tech stack |
 | [LLM Config](etc/config/README_en.md) | LLM configuration reference |
@@ -607,6 +631,3 @@ The workflow engine does not initialize the retired A2A-T negotiation state mach
 ## License
 
 This project is licensed under the **Apache License 2.0**. See [LICENSE](LICENSE) for details.
-
-
-数据库连接统一使用 `etc/conf/db/` 模板，密码由 `.env` / 环境变量引用；参见 [Database configuration / 数据库配置](docs/database-configuration.md)。旧连接配置不再作为运行时来源。

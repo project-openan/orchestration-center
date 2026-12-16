@@ -1,6 +1,8 @@
-# Prototype: Workflow Designer
+# Workflow Designer
 
-A modern, high-performance orchestration platform for multi-agent systems. This prototype provides a visual interface for designing workflows and managing agent registries.
+A modern, high-performance orchestration platform for multi-agent systems. It provides a visual interface for designing workflows and managing agent registries.
+
+The Portal plugin version is `0.5.0` (`package.json`; `plugin.manifest.js` reads it). Rebuild the plugin with `npm run build:plugin` when the Portal expects the updated bundle.
 
 ## Runtime Modes
 
@@ -50,8 +52,8 @@ In plugin mode, `src/index.jsx` consumes `usePortalContext()` (theme + api) and 
 
 ### Prerequisites
 
-- [Node.js](https://nodejs.org/) (Node.js 20.19+ or 22.12+ (required by Vite 7))
-- [Yarn](https://yarnpkg.com/) or [npm](https://www.npmjs.com/)
+- [Node.js](https://nodejs.org/) (20.19+ (20.x) or >=22.12; Vite 8 engines `^20.19.0 || >=22.12.0`)
+- [npm](https://www.npmjs.com/) (the repository ships `package-lock.json`)
 
 ### Installation
 
@@ -91,7 +93,13 @@ npm run preview
 
 ```bash
 # Run unit tests with coverage
-yarn coverage
+npm run coverage
+
+# Run unit tests once
+npm test
+
+# Lint
+npm run lint
 ```
 
 ---
