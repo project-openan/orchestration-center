@@ -68,7 +68,7 @@ from orchestrate.core.psop_generator import PsopGenerator, WorkflowGeneratorErro
 from orchestrate.core.shared_handlers import SharedHandlers
 from orchestrate.runtime.instance_projection import ResolutionRequest, bind_resolution_identity
 from orchestrate.server.sse_executor import dispatch_intent_sse
-from orchestrate.server.response_utils import ok, created, get_agent_cards
+from orchestrate.server.response_utils import ok, created, get_agent_cards, get_raw_agent_cards
 from orchestrate.server.middleware import RateLimiter
 from orchestrate.persistence import current_context
 from orchestrate.solution_package.manager import SolutionPackageManager
@@ -456,7 +456,7 @@ async def execute_workflow(
         resumed = await resume_execution_sse(request)
         if resumed is not None:
             return resumed
-        agent_cards = await get_agent_cards()
+        agent_cards = await get_raw_agent_cards()
         resolution_request = ResolutionRequest(
             scope=body.scope,
             authorized_instance_ids=body.authorized_instances,
@@ -527,7 +527,7 @@ async def execute_psop_by_id(
         )
         bind_resolution_identity(resolution_request, request)
         return await dispatch_intent_sse(
-            await get_agent_cards(), intent, lang=lang, semaphore=execute_semaphore,
+            await get_raw_agent_cards(), intent, lang=lang, semaphore=execute_semaphore,
             psop=psop, target_agent=target_agent, resolution_request=resolution_request, request=request,
         )
     except anyio.WouldBlock:

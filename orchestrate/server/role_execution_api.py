@@ -35,8 +35,8 @@ from orchestrate.persistence.errors import StorageError
 from orchestrate.runtime.instance_projection import ResolutionRequest, bind_resolution_identity
 from orchestrate.runtime.role_preview import build_role_preview
 from orchestrate.server.middleware import RateLimiter
-from orchestrate.server.response_utils import get_agent_cards, ok
-from orchestrate.server.sse_executor import dispatch_intent_sse
+from orchestrate.server.response_utils import get_raw_agent_cards, ok
+from orchestrate.server.sse_executor import dispatch_intent_sse, resume_execution_sse
 from orchestrate.server.storage_error_response import storage_http_exception
 
 config = get_conf()
@@ -147,7 +147,7 @@ async def preview_role_execution(
         resolution = _resolution_request_from(body)
         bind_resolution_identity(resolution, request)
         try:
-            cards = await get_agent_cards()
+            cards = await get_raw_agent_cards()
         except HTTPException as exc:
             if exc.status_code != 404:
                 raise
@@ -185,6 +185,9 @@ async def execute_role_execution(
     from loguru import logger
 
     try:
+        resumed = await resume_execution_sse(request)
+        if resumed is not None:
+            return resumed
         psop = SharedHandlers.retrieval().get_psop_by_id(body.psop_id)
         if psop is None:
             raise HTTPException(status_code=404, detail=f"Workflow {body.psop_id} not found")
@@ -194,11 +197,11 @@ async def execute_role_execution(
         resolution = _resolution_request_from(body)
         resolution.confirm_fingerprint = body.confirm_fingerprint
         bind_resolution_identity(resolution, request)
-        agent_cards = await get_agent_cards()
+        agent_cards = await get_raw_agent_cards()
         intent = body.user_intent or psop.name or psop.id
         return await dispatch_intent_sse(
             agent_cards, intent, target_agent=body.target_agent, lang=body.lang,
-            semaphore=execute_semaphore, psop=psop, resolution_request=resolution,
+            semaphore=execute_semaphore, psop=psop, resolution_request=resolution, request=request,
         )
     except anyio.WouldBlock:
         raise HTTPException(status_code=503, detail="Server is busy")

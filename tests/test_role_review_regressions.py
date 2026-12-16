@@ -209,7 +209,7 @@ def test_all_execution_apis_sign_resolved_snapshots_and_record_authenticated_cal
         get_psop_by_id=lambda _: template,
         retrieve_psop_by_intent_topn=lambda *_: [SimpleNamespace(workflow_id=template.id, name=template.name)]))
     for module in (external_api, frontend_support_server):
-        monkeypatch.setattr(module, "get_agent_cards", AsyncMock(return_value=[pilot_card("a", 1), pilot_card("b", 2)]))
+        monkeypatch.setattr(module, "get_raw_agent_cards", AsyncMock(return_value=[pilot_card("a", 1), pilot_card("b", 2)]))
     monkeypatch.setattr("orchestrate.handlers.dispatch.get_storage_handler", lambda _: SimpleNamespace(handle=records.append))
 
     class VerifyingClient:

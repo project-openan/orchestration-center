@@ -4,12 +4,6 @@
 
 """Sample composition adapter using the center's registry auth/TLS settings."""
 
-import json
-
-from a2a.types import AgentCard
-from google.protobuf.json_format import Parse
-
-from orchestrate.agentcard_loader import _normalize_agent_dict
 from orchestrate.registry_client.client_factory import AgentRegistryClientFactory
 
 
@@ -25,10 +19,9 @@ class ConfiguredRegistryCardProvider:
         self._url = registry_url
         self._factory = AgentRegistryClientFactory(config=dict(config))
 
-    async def load(self) -> list[AgentCard]:
+    async def load(self) -> list[dict]:
         client = self._factory.create_client(base_url=self._url)
         try:
-            raw = await client.list_exact()
-            return [Parse(json.dumps(_normalize_agent_dict(card)), AgentCard()) for card in raw]
+            return await client.list_exact()
         finally:
             await client.close()

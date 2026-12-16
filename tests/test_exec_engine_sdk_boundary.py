@@ -22,6 +22,35 @@ class _EmptyRetrieval:
         return []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_target", [False, True])
+async def test_raw_registry_cards_are_scoped_to_the_selected_host(monkeypatch, bad_target):
+    cards = [{"name": "unrelated", "capabilities": "invalid protobuf"},
+             {"name": "fallback", "capabilities": "invalid protobuf"},
+             {"name": "actual", "capabilities": {}, "supportedInterfaces": [
+                 {"url": "https://host.example/a2a", "protocolBinding": "HTTP+JSON"},
+             ]}]
+    if bad_target:
+        cards += [{"name": "actual"}, {"name": "actual", "capabilities": "invalid protobuf"}]
+    monkeypatch.setattr("common.util.config_util.get_conf", lambda: {})
+    client = _PublicWorkflowClient()
+    owning = MagicMock(return_value=client)
+    monkeypatch.setattr("orchestrate.runtime.exec_engine.WorkflowEngineClient.owning", owning)
+    engine = OrchestrationEngine(cards, target_agent="fallback")
+    psop = PSOP(name="Actual PSOP", workflow_host="actual", steps=[])
+    events = [event async for event in engine.events("run actual", psop=psop)]
+    if bad_target:
+        owning.assert_not_called()
+        assert events[-1]["data"]["code"] == "HOST_AGENT_AMBIGUOUS"
+        error = events[-1]["data"]["error"]
+        assert "ambiguous" in error
+        assert "supported_interfaces are required: actual" in error
+        assert "Failed to parse AgentCard dict" in error
+    else:
+        owning.assert_called_once()
+        assert client.sent[0][0] == "actual"
+
+
 def test_compatibility_dispatch_selects_the_registered_agent_by_name(monkeypatch):
     """The host is the agent the PSOP's SelfLoop tasks name; a center-only skill is not a marker."""
     worker = SimpleNamespace(name="Domain Worker", skills=[SimpleNamespace(id="diagnose", tags=[])])

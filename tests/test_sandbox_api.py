@@ -87,6 +87,7 @@ class _FakeService:
     async def start(self, psop, agent_cards, **kwargs):
         self.started = {
             "workflow_id": psop.id,
+            "agent_cards": agent_cards,
             "scenario": kwargs.get("scenario"),
             "templates": kwargs.get("templates"),
         }
@@ -121,7 +122,7 @@ def client(monkeypatch):
     async def fake_agent_cards():
         return []
 
-    monkeypatch.setattr(sandbox_api, "get_agent_cards", fake_agent_cards)
+    monkeypatch.setattr(sandbox_api, "get_raw_agent_cards", fake_agent_cards)
     app = FastAPI()
     @app.middleware("http")
     async def verified_fixture(request, call_next):
@@ -144,6 +145,39 @@ def test_start_sandbox_uses_separate_api_and_service(client):
     assert response.json()["data"]["status"] == "queued"
     assert service.started["workflow_id"] == "wf-1"
     assert service.started["scenario"] == StubScenario.ERROR
+
+
+@pytest.mark.parametrize("bad_target", [False, True])
+def test_sandbox_ignores_unreferenced_raw_cards_and_validates_selected_ones(client, monkeypatch, bad_target):
+    from orchestrate.server import response_utils
+
+    api, service = client
+    psop = _psop()
+    agent = psop.steps[0].subtasks[0].agent
+    cards = [{"name": "unreferenced", "capabilities": "not a protobuf message"},
+             {"name": agent, "capabilities": {}, "supportedInterfaces": [
+                 {"url": "http://127.0.0.1:9000", "protocolBinding": "HTTP+JSON"},
+             ]}]
+    if bad_target:
+        cards += [{"name": agent}, {"name": agent, "capabilities": "not a protobuf message"}]
+    registry = SimpleNamespace(list_exact=AsyncMock(return_value=cards), close=AsyncMock())
+    monkeypatch.setattr(response_utils, "AgentRegistryClientFactory", lambda: SimpleNamespace(
+        create_from_env=lambda: registry,
+    ))
+    monkeypatch.setattr(sandbox_api, "get_raw_agent_cards", response_utils.get_raw_agent_cards)
+    response = api.post("/rest/v1/orchestrate/sandbox/wf-1/run",
+                        json={"psop": psop.model_dump(mode="json")})
+    registry.close.assert_awaited_once()
+    if bad_target:
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert "ambiguous" in detail
+        assert "supported_interfaces are required" in detail
+        assert "Failed to parse AgentCard dict" in detail
+        assert service.started is None
+    else:
+        assert response.status_code == 202
+        assert [card.name for card in service.started["agent_cards"]] == [agent]
 
 
 def test_sandbox_routes_are_not_exposed_by_external_api():
@@ -188,7 +222,7 @@ def test_role_sandbox_rejects_before_registry_or_queue(client, monkeypatch, edit
     monkeypatch.setattr(sandbox_api.SharedHandlers, "retrieval", lambda: SimpleNamespace(
         get_psop_by_id=lambda _: role_psop))
     registry = AsyncMock(return_value=[])
-    monkeypatch.setattr(sandbox_api, "get_agent_cards", registry)
+    monkeypatch.setattr(sandbox_api, "get_raw_agent_cards", registry)
     response = api.post("/rest/v1/orchestrate/sandbox/wf-1/run",
                         json={"psop": payload} if editor_snapshot else {})
     assert response.status_code == 422
@@ -519,7 +553,7 @@ def probe_client(monkeypatch):
     async def fake_agent_cards():
         return []
 
-    monkeypatch.setattr(sandbox_api, "get_agent_cards", fake_agent_cards)
+    monkeypatch.setattr(sandbox_api, "get_raw_agent_cards", fake_agent_cards)
     app = FastAPI()
 
     @app.middleware("http")

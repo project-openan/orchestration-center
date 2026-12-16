@@ -22,9 +22,11 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from a2a.types import TaskState
+import httpx
+from a2a.types import AgentCapabilities, AgentCard, AgentInterface, TaskState
 from workflow_engine import MessageContent, StubWorkflowEngineClient
 
+from host_agent.adapters import DefaultEngineClientFactory, RegistryAgentCardProvider
 from host_agent.center_dispatch import KEY_ENV, write_center_dispatch_proof
 from host_agent.config import HostAgentConfig
 from host_agent.execution import HostExecutionTracker
@@ -242,6 +244,107 @@ async def test_execute_uses_explicit_psop_id_and_wraps_sdk_events(monkeypatch):
     terminal = queue.events[-1]
     assert terminal.status.state in {TaskState.TASK_STATE_COMPLETED, TaskState.TASK_STATE_FAILED}
     assert queue.events[-1].status.state is TaskState.TASK_STATE_COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_host_shuts_down_reporting_even_when_extension_cleanup_fails():
+    executor = _executor()
+    executor._extension_lifecycle = SimpleNamespace(aclose=AsyncMock(side_effect=RuntimeError("extension failed")))
+    phases = []
+    executor._execution_reporter = SimpleNamespace(
+        close=lambda **kwargs: phases.append(kwargs) or False,
+        wait_persisted=lambda timeout: phases.append(("persisted", timeout)) or True,
+        wait_closed=lambda timeout: phases.append(("closed", timeout)) or False,
+    )
+    with pytest.raises(RuntimeError, match="extension failed"):
+        await executor.aclose()
+    assert phases == [
+        {"persist_timeout": 7, "delivery_timeout": 3, "shutdown_timeout": 5},
+        ("persisted", 0), ("closed", 0),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_selfloop_only_host_does_not_load_the_registry(monkeypatch):
+    executor = _executor()
+    executor._workflow_repository.find.return_value = {
+        "id": "wf-local",
+        "name": "Run locally",
+        "steps": [{"name": "local", "type": "SelfLoop", "next": [{"step": "endNode"}],
+                   "subtasks": [{"description": "Aggregate locally", "agent": "host"}]}],
+    }
+    executor._load_agent_cards = AsyncMock(side_effect=AssertionError("unexpected registry lookup"))
+    executor._engine_client_factory = DefaultEngineClientFactory()
+    executor._control_point_factory = lambda _: None
+
+    async def run(**kwargs):
+        assert not kwargs["engine_client"].agent_names
+        yield {"type": "complete", "data": {"status": "success"}}
+
+    monkeypatch.setattr("host_agent.runtime.execute_psop", run)
+    queue = _EventQueue()
+    await executor.execute(_context(), queue)
+    executor._load_agent_cards.assert_not_awaited()
+    assert queue.events[-1].status.state == TaskState.TASK_STATE_COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_plain_host_passes_only_referenced_worker_cards_to_the_sdk(monkeypatch, duplicate):
+    executor = _executor()
+    executor._workflow_repository.find.return_value = {
+        "id": "wf-filter",
+        "name": "Filter dispatch cards",
+        "steps": [
+            {"name": "dispatch", "type": "AllSuccess",
+             "subtasks": [{"description": "Run remote work", "agent": "worker"}],
+             "next": [{"step": "local"}]},
+            {"name": "local", "type": "SelfLoop",
+             "subtasks": [{"description": "Aggregate locally", "agent": "host"}],
+             "next": [{"step": "endNode"}]},
+        ],
+    }
+    worker = AgentCard(name="worker", capabilities=AgentCapabilities(), supported_interfaces=[
+        AgentInterface(url="https://worker.example/a2a", protocol_binding="HTTP+JSON"),
+    ])
+    from google.protobuf.json_format import MessageToDict
+
+    cards = [
+        {"name": "unrelated", "capabilities": "invalid protobuf"},
+        {"name": "host", "capabilities": "invalid protobuf"},
+        MessageToDict(worker),
+    ]
+    if duplicate:
+        cards += [{"name": "worker", "capabilities": "invalid protobuf"}, {"name": "worker"}]
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"agentCards": cards}))
+    create_http_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "httpx.AsyncClient",
+        lambda **kwargs: create_http_client(transport=transport, **kwargs),
+    )
+    executor._agent_card_provider = RegistryAgentCardProvider("http://127.0.0.1:9999")
+    executor._engine_client_factory = DefaultEngineClientFactory()
+    executor._control_point_factory = lambda _: None
+    dispatches = []
+
+    async def run(**kwargs):
+        dispatches.append(kwargs["engine_client"].agent_names)
+        yield {"type": "complete", "data": {"status": "success"}}
+
+    monkeypatch.setattr("host_agent.runtime.execute_psop", run)
+    queue = _EventQueue()
+    await executor.execute(_context(), queue)
+
+    if duplicate:
+        assert dispatches == []
+        assert queue.events[-1].status.state == TaskState.TASK_STATE_FAILED
+        failure = queue.events[-1].status.message.parts[0].text
+        assert "Duplicate AgentCard name: worker" in failure and "ambiguous" in failure
+        assert "Failed to parse AgentCard dict" in failure
+        assert "supported_interfaces are required: worker" in failure
+    else:
+        assert dispatches == [["worker"]]
+        assert queue.events[-1].status.state == TaskState.TASK_STATE_COMPLETED
 
 
 @pytest.mark.asyncio

@@ -41,11 +41,13 @@ from a2a.types import (
 )
 from loguru import logger
 from workflow_engine import (
+    A2ATransport,
     EventCallback,
     EventType,
     Workflow,
     execute_psop,
 )
+from workflow_engine.client.agentcard_normalizer import agent_card_name
 
 from host_agent.adapters import (
     AgentCardProvider,
@@ -191,10 +193,28 @@ class HostAgentExecutor(AgentExecutor):
 
     async def aclose(self) -> None:
         close = getattr(self._extension_lifecycle, "aclose", None)
-        if close is not None:
-            await close()
-        if self._execution_reporter is not None:
-            await asyncio.to_thread(self._execution_reporter.close)
+        try:
+            if close is not None:
+                await close()
+        finally:
+            await self._close_execution_reporter()
+
+    async def _close_execution_reporter(self) -> None:
+        reporter = self._execution_reporter
+        if reporter is None:
+            return
+        if not callable(getattr(reporter, "wait_persisted", None)):
+            await asyncio.to_thread(reporter.close)
+            return
+        drained = await asyncio.to_thread(
+            reporter.close, persist_timeout=7, delivery_timeout=3, shutdown_timeout=5,
+        )
+        if not reporter.wait_persisted(0):
+            logger.warning("Execution reporting writer did not finish within the shutdown budget")
+        elif not drained:
+            logger.warning("Execution reporting shut down with unconfirmed events in the spool")
+        if not reporter.wait_closed(0):
+            logger.warning("Execution reporting workers are still exiting and hold the spool lease")
 
     def shutdown(self) -> None:
         stop = getattr(self._extension_lifecycle, "request_stop", None)
@@ -259,8 +279,10 @@ class HostAgentExecutor(AgentExecutor):
                     raise ValueError("ROLE_EXECUTION_NOT_ENABLED: unresolved role workflow")
             if role_dispatch:
                 role_snapshot = read_role_snapshot(metadata, workflow)
+            model = Workflow.from_dict(workflow) if isinstance(workflow, dict) else workflow
+            agent_names = model.referenced_agent_names()
             try:
-                agent_cards = await self._load_agent_cards()
+                agent_cards = await self._load_agent_cards() if agent_names else []
             except Exception as exc:
                 if role_dispatch:
                     raise DispatchValidationError(
@@ -269,8 +291,18 @@ class HostAgentExecutor(AgentExecutor):
                 raise
             role_context = None
             role_bridge = None
+            dispatch_cards = [card for card in agent_cards if agent_card_name(card) in agent_names]
+            if any(isinstance(card, dict) for card in dispatch_cards):
+                try:
+                    dispatch_cards = A2ATransport.validate_agent_cards(
+                        dispatch_cards, infer_security_requirements=True,
+                    )
+                except (TypeError, ValueError) as exc:
+                    if role_snapshot is not None:
+                        raise DispatchValidationError(str(exc), reason="REGISTRY_SCHEMA") from exc
+                    raise
             if role_snapshot is not None:
-                agent_cards = validated_agent_cards(role_snapshot, agent_cards)
+                dispatch_cards = validated_agent_cards(role_snapshot, dispatch_cards)
                 role_context = RoleExecutionContext(
                     execution_id=role_snapshot.execution_id,
                     caller_id=role_snapshot.context.caller_id,
@@ -286,10 +318,9 @@ class HostAgentExecutor(AgentExecutor):
                     [binding.task_id for binding in role_snapshot.bindings],
                     [card.instance_id for card in role_snapshot.cards],
                 )
-            dispatch_cards = agent_cards
             dispatch_provider = None
             if role_snapshot is not None:
-                dispatch_cards = project_dispatch_interfaces(role_snapshot, agent_cards)
+                dispatch_cards = project_dispatch_interfaces(role_snapshot, dispatch_cards)
                 user_provider = getattr(self, "_auth_provider", None)
                 if user_provider is not None:
                     dispatch_provider = ValidatingAuthProvider(

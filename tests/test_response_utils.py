@@ -91,6 +91,27 @@ class TestError:
 
 
 class TestGetAgentCards:
+    def test_raw_lookup_rejects_a_malformed_catalogue_envelope(self, monkeypatch):
+        client = _patch_registry_client(monkeypatch, raw_cards={"name": "Not a list"})
+
+        with pytest.raises(HTTPException) as raised:
+            asyncio.run(response_utils.get_raw_agent_cards())
+
+        assert raised.value.status_code == 503
+        assert "catalogue must be a list" in str(raised.value.__cause__)
+        client.close.assert_awaited_once()
+
+    def test_decoded_catalogue_reports_invalid_card_after_closing_client(self, monkeypatch):
+        raw = [{"name": "Invalid Worker", "capabilities": "invalid protobuf"}]
+        client = _patch_registry_client(monkeypatch, raw_cards=raw)
+
+        with pytest.raises(HTTPException) as raised:
+            asyncio.run(response_utils.get_agent_cards())
+
+        assert raised.value.status_code == 503
+        assert raised.value.detail == "Agent registry unavailable"
+        client.close.assert_awaited_once()
+
     def test_returns_normalized_cards_and_closes_client(self, monkeypatch):
         raw = [
             {"name": "Host Agent", "version": "1.0.0"},

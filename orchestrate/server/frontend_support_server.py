@@ -57,8 +57,8 @@ from common.config import (
 from orchestrate.handlers.dispatch import get_storage_handler
 from common.custom.interface_type import InterfaceType
 import orchestrate.handlers  # noqa: F401  - registers the bundled storage handlers
-from orchestrate.server.sse_executor import dispatch_intent_sse
-from orchestrate.server.response_utils import ok, created, error, get_agent_cards
+from orchestrate.server.sse_executor import dispatch_intent_sse, resume_execution_sse
+from orchestrate.server.response_utils import ok, created, error, get_agent_cards, get_raw_agent_cards
 from orchestrate.registry_client.client_factory import AgentRegistryClientFactory
 from orchestrate.agentcard_loader import _normalize_agent_dict
 from common.log.audit_logger import audit_logger, OperationObject, OperationName, LogLevel, OperationResult
@@ -1281,12 +1281,15 @@ async def execute_workflow(
 
     try:
         logger.info(f"Starting workflow execution: psop_id={psop_id}")
+        resumed = await resume_execution_sse(request)
+        if resumed is not None:
+            return resumed
         psop = SharedHandlers.retrieval().get_psop_by_id(psop_id)
         if not psop:
             raise HTTPException(status_code=404, detail=f"Workflow {psop_id} not found")
 
         logger.info(f"Workflow loaded: name={psop.name}, steps={len(psop.steps)}")
-        agent_cards = await get_agent_cards()
+        agent_cards = await get_raw_agent_cards()
 
         intent = user_intent or psop.name or psop_id
         resolution_request = resolution_request_from_query(
@@ -1330,9 +1333,12 @@ async def dispatch_to_agent(
     """
     try:
         logger.info(f"Dispatching intent to agent '{agent_name}'")
+        resumed = await resume_execution_sse(request)
+        if resumed is not None:
+            return resumed
 
         # Resolve the target agent's AgentCard from the registry
-        agent_cards = await get_agent_cards()
+        agent_cards = await get_raw_agent_cards()
 
         # Use the slim OrchestrationEngine which extracts __sdk_event__ metadata
         # from the A2A-T TaskUpdate stream.

@@ -60,6 +60,7 @@ from workflow_engine import (
     load_psop,
     search_psop,
 )
+from workflow_engine.client.agentcard_normalizer import agent_card_name
 
 from common.llm import get_llm_instance
 from common.util.config_util import get_conf
@@ -365,7 +366,9 @@ class LiveStreamingAgentExecutor(AgentExecutor):
             logger.info(f"[LiveStreamingAgent] PSOP load done ({time.time()-t0:.2f}s)")
 
             t0 = time.time()
-            agent_cards = await self._load_agent_cards()
+            names = workflow.referenced_agent_names()
+            raw_cards = await self._load_agent_cards() if names else []
+            agent_cards = [card for card in raw_cards if agent_card_name(card) in names]
             logger.info(f"[LiveStreamingAgent] Agent cards load done: {len(agent_cards)} cards ({time.time()-t0:.2f}s)")
 
             transport = A2ATransport(
@@ -443,7 +446,7 @@ class LiveStreamingAgentExecutor(AgentExecutor):
 
     async def _load_agent_cards(self) -> list:
         registry = RegistryClient(self._registry_url, ssl_verify=self._ssl_verify)
-        cards = await registry.fetch_agent_cards()
+        cards = await registry.fetch_raw_agent_cards()
         logger.info(f"[LiveStreamingAgent] Loaded {len(cards)} agent cards from registry")
         return cards
 
