@@ -71,3 +71,32 @@ def test_role_contract_examples(lang):
     assert not result.issues and result.can_execute and result.execution_admission.allowed
     assert result.resolution_fingerprint == submit.confirm_fingerprint
     assert preview.model_dump() == submit.model_dump(include=set(RolePreviewBody.model_fields))
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_orchestration_request_examples(lang):
+    from orchestrate.server.external_api import (
+        ExecuteRequest, IntentOrchestrateRequest, SearchRequest, SOPOrchestrateRequest,
+    )
+
+    path, = (DOCS / lang).glob("*API*.md")
+    api_reference = path.read_text(encoding="utf-8")
+    models = {"sop": SOPOrchestrateRequest, "intent": IntentOrchestrateRequest,
+              "search": SearchRequest, "execute": ExecuteRequest}
+    requests = re.findall(
+        r"```http\n +POST /api/v1/orchestrate/(\w+) HTTP/1.1\n(.*?)\n *```", api_reference, re.S,
+    )
+    validated = set()
+    for endpoint, request in requests:
+        headers, body = request.split("\n\n", 1)
+        assert "Authorization: Bearer <account-token>" in headers
+        if "multipart/form-data" in headers:
+            assert endpoint == "sop" and 'name="file"; filename=' in body
+            validated.add("upload")
+        else:
+            assert "Content-Type: application/json" in headers
+            models[endpoint].model_validate_json(body)
+            validated.add(endpoint)
+    assert validated == set(models) | {"upload"}
+    for field in ("file", "sop_content"):
+        assert re.search(rf"^ +\| {field} +\| (?:Yes|是) +\|", api_reference, re.M)

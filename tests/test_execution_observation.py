@@ -5,6 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
 import os
+from pathlib import Path
+import re
 import sqlite3
 from types import SimpleNamespace
 from uuid import uuid4
@@ -91,6 +93,33 @@ def test_only_admin_can_delete_auto_reported_record(observation, account_session
     deleted = client.delete(path, headers=account_session)
     assert deleted.status_code == 200, deleted.text
     assert store.detail(run) is None
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_host_replay_examples_on_public_api(observation, lang):
+    client, _, version, _ = observation
+    reference, = (Path(__file__).resolve().parents[1] / "docs" / lang).glob("*API*.md")
+    text = reference.read_text(encoding="utf-8")
+    examples = [json.loads(block) for block in re.findall(r"^```json\n(.*?)\n```", text, re.M | re.S)]
+    paths = re.findall(r"`GET (/api/v1/executions/{execution_id}/events\?view=timeline[^`]+)`", text)
+    assert len(paths) >= 2
+    assert all("through_cursor=3" in path for path in paths[:2])
+    run = str(uuid4())
+    node = task(task_id="38735a8e-b63d-4cb2-a59a-4f7685c06ec9")
+    assert post(client, start(run, version), event(run, 2, "task.started", node),
+                event(run, 3, "task.finished", node | {"outcome": "failed"})).status_code == 200
+    detail = f"/api/v1/executions/{run}"
+    assert client.get(detail).json()["data"]["last_cursor"] == "3"
+
+    retry = node | {"attempt": 2}
+    assert post(client, event(run, 4, "task.started", retry),
+                event(run, 5, "task.finished", retry | {"outcome": "succeeded"})).status_code == 200
+    first, second = [client.get(path.format(execution_id=run)).json() for path in paths[:2]]
+    assert first == {"events": [], "next_cursor": "1"}
+    assert first in examples
+    assert second["next_cursor"] == "2" and second["events"][0]["cursor"] == "2"
+    history = client.get(detail).json()["data"]["execution_history"]
+    assert {"execution_history": history} in examples
 
 
 def test_timeline_pages_replay_early_progress_before_the_frozen_cursor(observation, account_session):

@@ -167,7 +167,7 @@ integrations are described in [transport configuration](../transport-runtime.md)
 
     | Parameter | Required | Type   | Range              | Default | Description                    |
     |-----------|----------|--------|--------------------|---------|--------------------------------|
-    | file      | No       | file   | PDF/TXT/MD file    | -       | Solution package file to parse |
+    | file      | Yes      | file   | PDF/TXT/MD file    | -       | Solution package file to parse |
     | name      | No       | string | -                  | -       | Optional workflow name         |
     | binding | No | string | `instance` or `role` | `instance` | Generation mode |
     | catalog_version | No | string | Exact release | - | Only valid with `binding=role` |
@@ -181,7 +181,7 @@ integrations are described in [transport configuration](../transport-runtime.md)
     | binding | No | string | `instance` or `role` | `instance` | Generation mode |
     | catalog_version | No | string | Exact release | - | Only valid with `binding=role` |
 
-    > **Priority**: If both a file and a JSON request body are provided, the file takes priority.
+    > Choose one mode with `Content-Type`. Multipart requests require a `file` upload. A form field named `sop_content` cannot replace it. JSON requests require `sop_content`.
 
 - Request Example
 
@@ -191,6 +191,7 @@ integrations are described in [transport configuration](../transport-runtime.md)
     POST /api/v1/orchestrate/sop HTTP/1.1
     Host: your-host:5001
     Content-Type: multipart/form-data; boundary=----WebKitFormBoundary
+    Authorization: Bearer <account-token>
 
     ------WebKitFormBoundary
     Content-Disposition: form-data; name="file"; filename="solution.pdf"
@@ -255,7 +256,7 @@ integrations are described in [transport configuration](../transport-runtime.md)
 
     | Status Code | Description                                                       |
     |-------------|-------------------------------------------------------------------|
-    | 400         | Invalid filename, invalid PDF format, empty SOP content, chapter parsing failure |
+    | 400         | Missing multipart `file`, invalid filename, invalid PDF format, empty SOP content, chapter parsing failure |
     | 413         | File exceeds 100 MB                                               |
     | 422         | Invalid generation options, missing or mistyped `sop_content`, or field length exceeded                  |
     | 500         | Internal error during PDF parsing                                 |
@@ -1023,6 +1024,19 @@ Example response after accepting the first event with sequence 1.
 
 Defaults are `after_cursor=0`, `limit=100` (1–500) and `view=raw`. Set `view=timeline` for projections and `through_cursor` for an upper bound. Read top-level `events` and `next_cursor`. Advance by commit cursor, independently of host `seq`. Unknown executions return 404. `GET /api/v1/executions` and detail queries include host reports. A running record may have null `completed_at`. Check both business outcome and `event_coverage` (`collecting`, `gapped`, `complete`, `expired_incomplete`). A terminal event can arrive before earlier events.
 
+**Replay a host timeline**
+
+Read `last_cursor` from the execution detail and keep it as `through_cursor` for this replay. The center reads up to `limit` raw events before filtering out events without a timeline projection. **An empty page can advance the cursor.**
+
+For example, suppose `last_cursor` is `"3"` and the first raw event is `dev.openan.workflow.execution.started.v1`. The request `GET /api/v1/executions/{execution_id}/events?view=timeline&after_cursor=0&through_cursor=3&limit=1` returns the following page.
+
+```json
+{"events": [], "next_cursor": "1"}
+```
+
+Next, request `GET /api/v1/executions/{execution_id}/events?view=timeline&after_cursor=1&through_cursor=3&limit=1`.
+Use each page’s `next_cursor` as the next `after_cursor`. Compare cursors as integers and finish at the fixed upper bound. If the cursor stalls, moves backwards or exceeds the bound, stop and report a paging error.
+
 ---
 
 ## Appendices
@@ -1089,7 +1103,7 @@ Role workflows require `catalog_version` on the PSOP, unique task IDs, and no ro
 | started_at        | string (ISO8601) | Execution start time                                                                          |
 | completed_at      | string \| null   | Execution completion time (recorded even on failure)                                          |
 | status            | string           | Execution status: `"running"` / `"success"` / `"failed"` / `"stopped"`                        |
-| execution_history | array[object]    | Execution summary, not a complete replay. Legacy streamed records keep step entries with `step`, `tasks` (`task_response` records), `status` (`success` / `failed`) and optional `error`/`error_code`; host-reported records keep per-task attempt entries with `task_ref`, `task_id`, `attempt`, `outcome`, etc., plus `step_history`. Failed steps are retained while sibling steps complete |
+| execution_history | array[object]    | Execution summary, not a complete replay. Legacy streamed records keep step entries with `step`, `tasks` (`task_response` records), `status` (`success` / `failed`) and optional `error`/`error_code`; host-reported records have one entry per `task_id`. See `step_history` for steps. Failed steps are retained while sibling steps complete |
 | final_psop        | object \| null   | Final PSOP snapshot with task statuses at completion time                                     |
 | events            | array[object]    | Execution events, including steps, `task_request` / `task_response` and optional agent interactions                   |
 | error             | string \| null   | Error information when execution fails                                                        |
@@ -1108,7 +1122,29 @@ Role workflows require `catalog_version` on the PSOP, unique task IDs, and no ro
 
 Records have two shapes: legacy center-streamed records contain the fields in the table (including `error` and `error_code`); host-reported records (enabled by default with execution reporting) return `execution_id`, `psop_id`, `psop_revision`, `psop_name`, `started_at`, `last_received_at`, `completed_at`, `reported_outcome`, `status`, `step_count`, `event_coverage`, `declared_gaps`, `capture_status`, `projected_through`, `observed_through` and `last_cursor`, with no top-level `error` or `error_code`. Failure detail stays in `events`/the terminal event; decide from `reported_outcome`, `status` and `event_coverage`.
 
-`events` and the timeline keep only a bounded tail (currently 1000) and may omit events before the terminal event; see section 9 for fields and paging.
+The host detail projects `events` from only the last 1000 raw events ordered by `seq`. When `events_truncated=true`, use the paging procedure in section 9 to read earlier events.
+
+**Host task retry example**
+
+The outer fields of a task entry reflect the highest `attempt` number. An ongoing attempt may have no `outcome` yet. The `attempts` object contains all projected attempts keyed by their decimal string numbers. This detail excerpt shows one task that failed on its first attempt and succeeded on its second.
+
+```json
+{
+  "execution_history": [
+    {
+      "task_id": "38735a8e-b63d-4cb2-a59a-4f7685c06ec9",
+      "step_ref": "s0",
+      "task_ref": "s0/t0",
+      "attempt": 2,
+      "outcome": "succeeded",
+      "attempts": {
+        "1": {"task_id": "38735a8e-b63d-4cb2-a59a-4f7685c06ec9", "step_ref": "s0", "task_ref": "s0/t0", "attempt": 1, "outcome": "failed"},
+        "2": {"task_id": "38735a8e-b63d-4cb2-a59a-4f7685c06ec9", "step_ref": "s0", "task_ref": "s0/t0", "attempt": 2, "outcome": "succeeded"}
+      }
+    }
+  ]
+}
+```
 
 ---
 
