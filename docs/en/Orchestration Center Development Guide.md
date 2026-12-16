@@ -19,6 +19,8 @@ SPDX-License-Identifier: Apache-2.0
 
 # Orchestration Center Development Guide
 
+> 中文版本：[中文](../zh/%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97.md)
+
 ## 1. Feature Introduction
 The Orchestration Center is a visual orchestration platform for multi-agent collaboration, supporting the definition of invocation relationships and execution flows between agents through a graphical workflow designer. The backend parses workflows and drives agent collaboration using a Python framework, helping users efficiently build, manage, and run complex Agent collaboration workflows.
 
@@ -38,8 +40,9 @@ In addition to the above custom implementations, this feature provides an extens
 This module is designed to be part of a Python project. Ensure the following files are present in the project directory:
 
 **Custom Handler Module:**
-- `default_handle.py` - Contains base classes, registry, and default handlers
-- `custom_handle.py` - Custom handler extension module (if needed)
+- `common/custom/default_handle.py` - Base classes and registry mechanism only (no default handlers)
+- `orchestrate/handlers/` - Built-in default and SQL handlers; registered when `orchestrate.handlers` is imported
+- Add and register custom handler modules as needed; the repository does not ship `custom_handle.py` and has no auto-loader keyed on that filename
 
 **LLM Module:**
 - `common/llm/__init__.py` - Module export file
@@ -55,6 +58,7 @@ This module is designed to be part of a Python project. Ensure the following fil
 Verify default handlers:
 ```python
 from common.custom.default_handle import HandlerRegistry, InterfaceType
+import orchestrate.handlers  # register built-in default handlers
 
 # Verify that default handlers are available
 handler = HandlerRegistry.get_handler(InterfaceType.SAVE_PSOP)
@@ -88,7 +92,7 @@ The system adopts a registry pattern. The core components include:
 | Default Handlers | Provide built-in implementations for common operations |
 | Custom Handlers | User-extended implementations that override default behavior |
 
-```
+```text
 ┌──────────────────────┐
 │   Business Caller    │
 └──────────┬───────────┘
@@ -117,8 +121,10 @@ The following scenarios require users to implement custom handlers:
 | Scenario | Description | Example |
 |----------|-------------|---------|
 | Database Persistence | `persistence_mode=postgresql` or `mysql` selects the bundled SQL handlers | PSOP and execution records in PostgreSQL/MySQL |
-| Custom Storage Media | A backend not bundled by this service requires custom storage handlers | MongoDB or Redis storage integration |
+| Override Built-in Handlers | Replace an operation implementation under a supported persistence mode (`register_default` for `file`; `register` for `postgresql`/`mysql`) | Audit/cache wrappers, test doubles |
 | Storage Logic Customization | When additional business logic needs to be added to save/query/delete operations, a custom handler is needed to extend default behavior | Adding audit logging when saving PSOP |
+
+`persistence_mode` accepts only `file`, `postgresql` and `mysql`; a new backend that is not built in cannot be enabled by registering a handler alone. Extend the connection/storage support first; unknown modes are rejected at startup.
 
 **Configuration Notes:**
 
@@ -164,13 +170,18 @@ class MyCustomHandle(BaseHandler):
 ```
 Step 3: Register the custom handler
 
-Register the custom handler at application startup:
+`HandlerRegistry` keeps a file-mode default slot and an override slot per interface:
+- File mode: `HandlerRegistry.register_default(InterfaceType.SAVE_PSOP, MyCustomHandle)` replaces the default implementation;
+- SQL modes (`postgresql`/`mysql`): `HandlerRegistry.register(InterfaceType.SAVE_PSOP, MyCustomHandle)` writes the override slot, which `get_handler` selects only in those modes.
+
 ```python
-# Register custom handler
-# Note: Registration should be completed before business processing begins
-HandlerRegistry.register(InterfaceType.GET_PSOP_BY_ID, MyCustomHandle)
+# Replace the default file-mode implementation
+HandlerRegistry.register_default(InterfaceType.SAVE_PSOP, MyCustomHandle)
+# For SQL modes use: HandlerRegistry.register(InterfaceType.SAVE_PSOP, MyCustomHandle)
 ```
-Warning: A later-registered handler will overwrite a previous handler of the same type. Ensure the registration order matches expectations.
+Registration should be completed before business processing begins and after the built-in handlers (`orchestrate.handlers`) are imported. Warning: a later registration in the same slot overwrites the previous implementation; ensure the registration order matches expectations.
+
+Note: in `file` mode, regular workflow reads go directly through `WorkflowRetrieval`/`WorkflowStorage` and do not call `HandlerRegistry`; `GET_PSOP_BY_ID`/`GET_ALL_PSOP` overrides take effect only in SQL modes through the extension override. `SAVE_PSOP`, `DELETE_PSOP` and execution-record handlers use the slots above through storage dispatch.
 
 Step 4: Use the handler
 
@@ -178,7 +189,7 @@ Retrieve and use the handler in business code:
 ```python
 # Get handler instance
 # HandlerRegistry will automatically return the registered custom handler or default implementation
-handle = HandlerRegistry.get_handler(InterfaceType.GET_PSOP_BY_ID)
+handle = HandlerRegistry.get_handler(InterfaceType.SAVE_PSOP)
 
 # Use the handler for business execution
 result = handle.handle(...)
@@ -189,35 +200,27 @@ Below is a complete custom handler implementation example:
 ```python
 from common.custom.default_handle import BaseHandler, HandlerRegistry, InterfaceType
 
-class SaveCustomHandle(BaseHandler):
-    """Custom query handler"""
-    
-    def handle(self, query_params=None):
-        """
-        Custom query logic
-        
-        Args:
-            query_params: Query parameter dictionary
-            
-        Returns:
-            List of query results
-        """
-        # Example: implement custom query logic
-        if not query_params:
-            return []
-        
-        # Custom query implementation
-        results = []
-        # ... business logic
-        return results
+class CustomDeletePsopHandler(BaseHandler):
+    """Custom delete handler example"""
 
-# Register
-HandlerRegistry.register(InterfaceType.SAVE_PSOP, SaveCustomHandle)
+    def handle(self, workflow_id=None):
+        """
+        Args:
+            workflow_id: PSOP ID to delete
+
+        Returns:
+            bool: whether deletion succeeded; add audit or cache cleanup logic here
+        """
+        print(f"custom delete: {workflow_id}")
+        return True
+
+# Replace the default file-mode implementation (use HandlerRegistry.register for SQL modes)
+HandlerRegistry.register_default(InterfaceType.DELETE_PSOP, CustomDeletePsopHandler)
 
 # Use
-handler = HandlerRegistry.get_handler(InterfaceType.SAVE_PSOP)
-data = handler.handle({"id": 1})
-print(data)
+handler = HandlerRegistry.get_handler(InterfaceType.DELETE_PSOP, mode="file")
+deleted = handler.handle("demo-workflow-id")
+print(deleted)
 ```
 #### 4.1.4 Default Handler Reference
 
@@ -229,11 +232,16 @@ If no custom handler is registered, the system will use the following default im
 | GetAllPsopsHandler | GET_ALL_PSOP | Query all PSOPs |
 | GetPsopHandler | GET_PSOP_BY_ID | Query the corresponding PSOP by its ID |
 | DeletePsopHandler | DELETE_PSOP | Delete PSOP |
+| SaveExecutionRecordHandler | SAVE_EXECUTION_RECORD | Save an execution record |
+| ListExecutionRecordsHandler | LIST_EXECUTION_RECORDS | List execution records |
+| GetExecutionRecordHandler | GET_EXECUTION_RECORD | Query an execution record by ID |
+| DeleteExecutionRecordHandler | DELETE_EXECUTION_RECORD | Delete an execution record |
 
 #### 4.1.5 Testing and Verification
 Verify default handlers:
 ```python
 from common.custom.default_handle import HandlerRegistry, InterfaceType
+import orchestrate.handlers  # register built-in default handlers
 
 # Verify default handler
 handler = HandlerRegistry.get_handler(InterfaceType.GET_PSOP_BY_ID)
@@ -242,21 +250,22 @@ print(f"Currently used handler: {type(handler).__name__}")
 ```
 Verify custom handler registration:
 ```python
-from common.custom.default_handle import HandlerRegistry, InterfaceType
+from common.custom.default_handle import BaseHandler, HandlerRegistry, InterfaceType
+import orchestrate.handlers  # ensure built-in defaults are registered
 
 class TestHandle(BaseHandler):
     def handle(self, *args, **kwargs):
         return "test_success"
 
 # Before registration
-handler_before = HandlerRegistry.get_handler(InterfaceType.SAVE_PSOP)
+handler_before = HandlerRegistry.get_handler(InterfaceType.SAVE_PSOP, mode="file")
 print(f"Before registration: {type(handler_before).__name__}")
 
-# Register
-HandlerRegistry.register(InterfaceType.SAVE_PSOP, TestHandle)
+# Replace the default file-mode handler (use HandlerRegistry.register for SQL modes)
+HandlerRegistry.register_default(InterfaceType.SAVE_PSOP, TestHandle)
 
 # After registration
-handler_after = HandlerRegistry.get_handler(InterfaceType.SAVE_PSOP)
+handler_after = HandlerRegistry.get_handler(InterfaceType.SAVE_PSOP, mode="file")
 print(f"After registration: {type(handler_after).__name__}")
 
 # Verify functionality
@@ -281,11 +290,13 @@ Restart the process after changing settings; model clients are cached per proces
 - 1. The registration was performed after the handler was retrieved
 - 2. The registered interface type does not match the one actually used
 - 3. The custom handler did not properly inherit from BaseHandler
+- 4. File mode used `HandlerRegistry.register` (that slot only takes effect in `postgresql`/`mysql` modes); file mode must use `register_default`
 
 **Solutions**:
 - 1. Ensure registration is completed at application startup, before any business processing
 - 2. Check that the InterfaceType used during registration and retrieval is consistent
 - 3. Confirm that the custom handler properly inherits from BaseHandler and implements the handle method
+- 4. Use `register_default` in file mode; use `register` in SQL modes with `persistence_mode` set to `postgresql` or `mysql`
 
 ### 5.2 New Model Configuration Not Taking Effect?
 
@@ -344,7 +355,7 @@ The internal API (`/rest/v1/orchestrate/*`) supports token-based authentication 
 - **First boot**: an empty SQL user store requires `OC_ADMIN_INITIAL_PASSWORD` or `admin_initial_password_file`; `seed_admin_if_empty()` creates `admin` from that secret. Existing users are not reset. Change the initial password in the UI and log in again.
 - **Registration**: `POST /auth/register` endpoint available, username format validated, password complexity enforced by the backend (the UI also validates input)
 - **User management**: `GET /auth/users` (list), `DELETE /auth/users/{username}` (delete, admin protected)
-- **Auth module**: `orchestrate/server/auth.py` -- `SessionStore` maps token to (username, expiry), `auth_middleware`
+- **Auth module**: `orchestrate/server/auth.py` handles authentication and Cookie/Bearer; SQL modes store token digests in the shared database through `SqlSessionStore` (`orchestrate/server/sql_sessions.py`), while file mode uses the in-process `SessionStore`
 - **Auth endpoints**: `POST /auth/login`, `POST /auth/register`, `POST /auth/logout`, `GET /auth/check`, `GET /auth/users`, `DELETE /auth/users/{username}`
 - **is_auth_enabled()**: Checks `persistence_mode` -- PostgreSQL/MySQL mode queries `has_any_user()`, file mode checks `access_password` config
 
@@ -355,7 +366,7 @@ The internal API (`/rest/v1/orchestrate/*`) supports token-based authentication 
 
 **Common to both modes**:
 - **Token delivery**: internal APIs accept an HttpOnly, SameSite=Lax cookie or Bearer header. Secure follows `public_scheme` or the trusted public request scheme, not backend TLS alone. EventSource uses the cookie. Public `/api/v1/*` requires an explicit Bearer from `POST /api/v1/auth/token`; cookies and URL tokens do not authenticate it.
-- **Password hashing**: the frontend sends the plaintext password over TLS; the backend hashes it (per-user salt in DB mode, or against the configured `v4:` bcrypt value in file mode). A bare SHA-256 value is deprecated: `security_preflight` refuses it on a new deployment (no state in the data directory) unless `ORCH_ALLOW_LEGACY_ACCESS_PASSWORD=1`, warns on an existing one, and `orchestrate/server/access_password.py` rewrites it to bcrypt after a successful login. Durable jobs freeze a version-2 credential revision (`orchestrate/server/credential_revision.py`); unversioned revisions are accepted only for jobs created before the persisted `credential_revision_epoch`, for at most 30 days.
+- **Password hashing**: the frontend sends the plaintext password in the request (use HTTPS in production); the backend hashes it (per-user salt in DB mode, or against the configured `v4:` bcrypt value in file mode). A bare SHA-256 value is deprecated: `security_preflight` refuses it on a new deployment (no state in the data directory) unless `ORCH_ALLOW_LEGACY_ACCESS_PASSWORD=1`, warns on an existing one, and `orchestrate/server/access_password.py` rewrites it to bcrypt after a successful login. Durable jobs freeze a version-2 credential revision (`orchestrate/server/credential_revision.py`); unversioned revisions are accepted only for jobs created before the persisted `credential_revision_epoch`, for at most 30 days.
 - **Required**: no anonymous mode, loopback exemption or TESTING bypass. Missing account configuration rejects startup; runtime unavailability returns 503. Password changes, deletion and logout revoke sessions; API tokens have the same TTL.
 
 ### 6.2 TLS/HTTPS Configuration
@@ -409,7 +420,7 @@ Update client trust material where required; do not overwrite the CA store used 
 
 2. Set `enable_https=true` in `etc/conf/server.conf`. Set `verify_client=true` for mTLS.
 
-3. Set `client_verify_server=false` in `etc/conf/server.conf` to skip remote cert verification (self-signed certs).
+3. Set `client_verify_server=false` in `etc/conf/server.conf` only for self-signed certificates in local/development environments; keep it `true` with a trusted CA in production.
 
 4. Restart the backend service.
 

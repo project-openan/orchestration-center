@@ -1,5 +1,7 @@
 # SPG 导入与默认工作流库
 
+> English version: [English](../en/SPG%20Import.md)
+
 内置的 19 套方案包和 PSOP 是**规划示例，不是自包含的业务执行环境**。
 `samples/agentcard/spg_an_l4_agents.yaml` 是规划能力目录，其回环地址是占位，
 不代表样例启动器会启动这些服务；启动器仍只实现已说明的 SPN 示例。
@@ -14,8 +16,13 @@
 
 内部上传和外部单章解析统一识别 `5. Interaction Flow` 及 `6. Interaction Flow`
 等编号变体，保留 PDF 最后一页。缺少必需流程章、模型转换错误时明确失败，不将
-失败提示当作 Markdown 保存；上传失败不创建方案包。上传得到 PreFlow，生成并
-保存 PSOP 是后续独立步骤。
+失败提示当作 Markdown 保存；上传失败不创建方案包。
+
+`POST /rest/v1/orchestrate/parse-pdf` 解析并保存方案包记录后返回 PreFlow，PSOP 生成与保存是后续步骤；
+设计器 PDF 导入与 `/rest/v1/orchestrate/generate-psop`（`source=spg_pdf`）、
+`/api/v1/orchestrate/sop` 的 PDF 模式会在单次请求内解析、生成并保存 PSOP
+（`generate-psop` 还会先保存方案包记录，模型生成失败时该方案包记录可能保留；`/api/v1/orchestrate/sop` 不写方案包）。
+`batch_spg_to_psop` 先导出生成物；不带 `--dry-run` 时保存到当前存储并回读校验（状态 `success`），带 `--dry-run` 时只导出（状态 `generated`）。
 
 模型通过 `etc/config/models.yaml`（或 `LLM_CONFIG_FILE`）配置 chat，秘密从环境变量/
 `.env` 引用。存储通过 `persistence_mode` 选择 file、postgresql 或 mysql，数据库连接
@@ -44,8 +51,7 @@ success 跳过。dry-run 或保存失败后可复用导出结果，不重新调�
 
 ## 默认库与已有安装升级
 
-三种存储模式都会幂等补充缺失的默认流程；启动播种不覆盖已存在的 ID。
-方案包能跳转到流程，仅表示示例关联存在，不代表外部 Agent 已就绪。
+单实例启动时，三种存储模式都会幂等补充缺失的默认流程；启动播种不覆盖已存在的 ID。cluster 模式启动不做播种，需另行准备或迁移默认库。方案包能跳转到流程，仅表示示例关联存在，不代表外部 Agent 已就绪。
 
 新安装会获得使用视觉模型重新生成的 19 套 SPG 默认 PSOP。方案包沿用原有工作流 ID。
 当前示例的范围取决于可匹配的技能，例如 IG1523B 保留核心网故障诊断。

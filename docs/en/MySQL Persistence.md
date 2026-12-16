@@ -3,6 +3,8 @@ SPDX-License-Identifier: Apache-2.0 -->
 
 # MySQL persistence
 
+> 中文版本：[中文](../zh/MySQL%E6%8C%81%E4%B9%85%E5%8C%96%E9%85%8D%E7%BD%AE.md)
+
 Requires **MySQL 8.0.19+**; MySQL 8.4 LTS is used in integration CI. MySQL 5.7 and
 MariaDB are not supported by this dialect. Install `requirements.txt` to obtain
 PyMySQL and DBUtils; no additional OS client library is needed.
@@ -11,10 +13,17 @@ PyMySQL and DBUtils; no additional OS client library is needed.
 
 Set `persistence_mode=mysql` in `etc/conf/server.conf`. This selects the same
 database-backed handlers as PostgreSQL: PSOP workflows, execution records and
-user accounts. PreFlow, templates, solution packages, sandbox sessions and audit
-files retain their existing file storage. Sessions/login tokens remain in memory
-and still require a single server process. Selecting MySQL does not migrate
-existing JSON/PostgreSQL data or copy demo workflows into the database.
+user accounts enter the database, while PreFlows, solution-package records and
+workflow links, sandbox reports/Stub templates and durable jobs/events use
+`orchestration_documents`. Built-in templates remain read-only resources under
+`samples/`, original PDFs remain temporary parsing inputs, and application/audit
+logs stay in files. SQL-mode login sessions are stored in the shared database as
+token digests only, so they survive a restart and work across replicas. Selecting
+MySQL does not migrate existing JSON/PostgreSQL data. A single-instance first
+startup creates tables and idempotently seeds the 19 bundled default PSOPs;
+cluster mode requires a pre-initialized schema and skips startup seeding, so
+prepare or migrate the defaults separately. Migrate legacy file-mode runtime
+objects with the script described in [Storage and Multi-instance](Storage%20and%20Multi-instance.md).
 
 The service creates the database if absent and creates/verifies its tables at
 startup. The account needs CREATE DATABASE only when the database is missing;

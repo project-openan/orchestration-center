@@ -1,6 +1,4 @@
 <!--
-
-> Legacy / not supported with current service images: the instructions below are historical. `deploy-all.ps1` now fails before any cloud operation. It lacks current account bootstrap, complete model mounts, independent registry identity and Secret Manager injection. Use the current [Helm/Compose deployment contract](https://github.com/project-openan/openan-installation/blob/main/containerized/TRANSPORT_DEPLOYMENT.md); no current GCP acceptance is claimed.
 Copyright (c) 2026 Huawei Technologies Co., Ltd.
 All Rights Reserved.
 
@@ -19,7 +17,11 @@ SPDX-License-Identifier: Apache-2.0
    under the License.
 -->
 
+> **Legacy / not supported with current service images:** the instructions below are historical. `deploy-all.ps1` now fails before any cloud operation. It lacks current account bootstrap, complete model mounts, independent registry identity and Secret Manager injection. Use the current [Helm/Compose deployment contract](https://github.com/project-openan/openan-installation/blob/main/docs/en/TRANSPORT_DEPLOYMENT.md); no current GCP acceptance is claimed.
+
 # Orchestration Center - Google Cloud Platform Containerized Deployment Guide
+
+> 中文版本：[中文](../zh/%E7%BC%96%E6%8E%92%E4%B8%AD%E5%BF%83GCP%E5%AE%B9%E5%99%A8%E5%8C%96%E9%83%A8%E7%BD%B2%E6%8C%87%E5%8D%97.md)
 
 This guide helps you deploy the Orchestration Center to Google Cloud Platform **step by step**, no technical background required.
 

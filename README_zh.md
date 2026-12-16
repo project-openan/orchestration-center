@@ -21,7 +21,7 @@ SPDX-License-Identifier: Apache-2.0
 
 <p align="center">
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.12+-blue.svg" alt="Python"></a>
-  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-20.19+-green.svg" alt="Node.js"></a>
+<a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%5E20.19.0%20%7C%7C%20%3E%3D22.12.0-green.svg" alt="Node.js"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-orange.svg" alt="License"></a>
 </p>
 
@@ -66,21 +66,17 @@ sequenceDiagram
         Note over User, Reg: 2. 工作流创建（三种方式）
         alt 2a. PDF 导入
             User->>FE: 上传 PDF
-            FE->>+BE: POST /rest/v1/orchestrate/parse-pdf
-            BE->>LLM: 解析章节与任务
-            LLM-->>BE: 结构化 PreFlow
-            BE-->>-FE: PreFlow JSON
-            FE->>BE: POST /rest/v1/orchestrate/generate-from-preflow
-            BE->>LLM: 从 PreFlow 生成 PSOP
+            FE->>+BE: POST /rest/v1/orchestrate/generate-psop<br/>(source=spg_pdf, file, binding)
+            BE->>LLM: 解析章节并生成 PSOP
             LLM-->>BE: PSOP 工作流
-            BE-->>FE: PSOP JSON
+            BE-->>-FE: PSOP JSON（已保存）
         else 2b. 拖拽编排
-            User->>FE: 拖拽 Agent、连接节点、配置条件
+            User->>FE: 拖拽 Agent 或角色、连接节点、配置条件
             FE->>FE: 构建工作流图（React Flow）
         else 2c. 自然语言意图
             User->>FE: 输入意图文本
-            FE->>+BE: POST /rest/v1/orchestrate/generate-from-intent
-            BE->>Reg: 获取 AgentCard 列表
+            FE->>+BE: POST /rest/v1/orchestrate/generate-psop<br/>(source=intent, binding)
+            BE->>Reg: 获取 AgentCard（仅实例模式）
             Reg-->>BE: AgentCard[]
             BE->>LLM: 从意图生成 PSOP
             LLM-->>BE: PSOP 工作流
@@ -148,7 +144,7 @@ PSOP 意图检索、可选的 embedding 召回开关及其降级行为见 [PSOP 
 | 组件 | 版本要求 |
 |------|----------|
 | Python | 3.12+ |
-| Node.js | 20.19+ |
+| Node.js | 20.19+（20.x）或 >=22.12（Vite 8 engines：`^20.19.0 \|\| >=22.12.0`） |
 
 ### 安装运行
 
@@ -202,8 +198,9 @@ flowchart TB
 
     subgraph storage["存储"]
         direction LR
-        file[("文件 JSON")]
+        file[("文件 JSON + SQLite 观测")]
         pg[("PostgreSQL")]
+        mysql[("MySQL")]
     end
 
     subgraph agents["A2A Agent"]
@@ -218,6 +215,7 @@ flowchart TB
     domain --> engine
     engine --> file
     engine --> pg
+    engine --> mysql
     engine -->|"A2A-T 协议"| wb["Host Agent（执行宿主）<br/>(Leader · workflow-engine SDK)"]
     wb -->|"A2A 协议<br/>+ A2A-T 协商"| a1
     wb --> a2
@@ -231,6 +229,8 @@ flowchart TB
 
 ## API 概览
 
+随服务 OpenAPI 校验的完整方法/路径清单见[接口清单](docs/zh/ENDPOINTS.md)；下表为主要路由摘要。
+
 ### 对外 API (`/api/v1/*`)
 
 | 方法 | 端点 | 说明 |
@@ -239,7 +239,7 @@ flowchart TB
 | `POST` | `/api/v1/orchestrate/intent` | 意图编排 |
 | `GET` | `/api/v1/orchestrate/psop/{id}` | 获取 PSOP 工作流详情 |
 | `POST` | `/api/v1/orchestrate/search` | 自然语言语义检索工作流 |
-| `POST` | `/api/v1/orchestrate/execute` | 自动编排+执行（SSE 流式推送） |
+| `POST` | `/api/v1/orchestrate/execute` | 按意图检索并执行已有 PSOP（SSE），不自动生成 |
 | `GET` | `/api/v1/orchestrate/execute/{id}` | 执行指定 PSOP（SSE 流式推送） |
 | `GET` | `/api/v1/executions` | 查询执行记录列表 |
 | `GET` | `/api/v1/executions/{id}` | 查询执行结果 |
@@ -252,9 +252,10 @@ flowchart TB
 | `GET` | `/workflows/{id}` | 获取工作流详情 |
 | `POST` | `/workflows` | 创建工作流 |
 | `DELETE` | `/workflows/{id}` | 删除工作流 |
-| `POST` | `/parse-pdf` | 解析 PDF SolutionPackage 提取 PreFlow |
-| `POST` | `/generate-from-preflow` | 从 PreFlow 生成 PSOP |
-| `POST` | `/generate-from-intent` | 从意图生成 PSOP |
+| `POST` | `/generate-psop` | 工作台统一生成入口：PDF 使用 multipart `source=spg_pdf`；意图/PreFlow 使用 JSON `source=intent` 或 `source=preflow` |
+| `POST` | `/parse-pdf` | 兼容旧调用的 PDF 解析接口（提取 PreFlow） |
+| `POST` | `/generate-from-preflow` | 兼容旧调用的 PreFlow + AgentCards 生成 |
+| `POST` | `/generate-from-intent` | 兼容旧调用的意图生成 |
 | `POST` | `/retrieve-by-intent` | 按意图检索工作流 |
 | `POST` | `/retrieve-topn-by-intent` | 按意图检索 Top-N 工作流 |
 | `GET` | `/agent-cards` | 查询可用 Agent 列表 |
@@ -290,7 +291,7 @@ flowchart TB
 
 **数据库模式（`persistence_mode=postgresql` 或 `mysql`）**：
 
-- 明文密码通过 TLS 发送到后端，使用版本化 bcrypt 哈希保存；旧哈希在成功登录后升级。
+- 登录请求将密码发送到后端（生产环境应使用 HTTPS 保证传输机密性），由后端使用版本化 bcrypt 哈希保存；旧哈希在成功登录后升级。
 - SQL 空用户库首次启动需注入 `OC_ADMIN_INITIAL_PASSWORD` 或配置 `admin_initial_password_file` 来创建 admin；无硬编码默认密码，已有账号不会重置。
 - 自助注册默认关闭；显式设置 `auth.register.enabled=true` 后才可注册。
 - 密码要求至少 8 位，且至少包含以下两类字符：数字、大写字母、小写字母、特殊字符。该策略在服务端强制校验（`common/util/password_util.validate_password_complexity`），而不仅仅是前端界面提示。
@@ -310,7 +311,26 @@ flowchart TB
 
 Cookie 只会在**同源**请求中被携带。当前提供的两种部署方式——docker-compose 中前后端都在 nginx 之后，以及 `npm run dev` 时 Vite 开发服务器自带的 `/api/orchestrate` 代理——都让前端与本 API 处于同一来源，因此这一点是透明的。若手动配置为直连 IP 部署（前后端确实处于不同源），则需要将 `CORS_ORIGINS` 设置为前端的确切来源（而非默认的 `*`，因为它无法与带凭证的请求组合使用），Cookie 才能跨源生效。
 
-> **会话存储仅限单进程。** 令牌保存在运行中 Python 进程的内存字典中。若以多个 `uvicorn` worker 运行，或在负载均衡后部署多个副本，会间歇性地拒绝本应有效的令牌——因为某个 worker 签发的令牌对其他 worker 不可见。每次进程重启也会导致所有活动会话登出（鉴于令牌本身有 TTL，这本身无害，但仍需提前预期）。当前内置的两条启动路径（`orchestrate/start.py`）都是单进程运行，因此默认情况下不会触发此问题——但如果之后需要多 worker 或多副本部署，必须先将会话存储迁移到共享后端（例如现有的 PostgreSQL 数据库，或 Redis）。
+> **会话存储取决于持久化模式。** SQL 模式（`postgresql`/`mysql`）只在共享数据库中保存令牌摘要：会话跨重启保留并对副本可见，改密、删除账号或显式登出会撤销会话。文件模式把会话保存在进程内内存字典，仅限单写入进程。多 worker 或多副本部署请使用 SQL 模式；见[存储与多实例部署](docs/zh/存储与多实例部署.md)。
+
+### 启动失败关闭
+
+内部与公开 API 默认共用账号认证，与 TLS 设置无关。启动预检在绑定端口前确认已配置账号凭据：
+文件模式用 `python generate_access_password.py` 或 `ORCH_ACCESS_PASSWORD` 设置登录密码哈希；
+数据库模式已有用户即可，仅空库时需要 `OC_ADMIN_INITIAL_PASSWORD` 或
+`admin_initial_password_file`。初始密码须满足复杂度要求并在首次登录后修改，不会重置已有用户。
+HTTP 与 HTTPS 都要求账号登录（包括回环部署）；没有关闭认证的开发开关，`TESTING`
+也不能改变运行时认证。公开模板故意不含密码，启动前必须配置；HTTP 会记录明文传输告警。
+`GET /health` 仍是公开的最小存活探针，不代表就绪或业务鉴权。显式旧式 mTLS 可供直连集成使用，
+但不能授权前端/内部账号 API。
+
+### 示例 Agent 凭据
+
+内置示例 Agent 使用仓库中 `samples/agent_credentials.json` 的平台默认凭据访问**仅本机**演示端点。
+该文件由示例 Agent 读取，不由编排后端读取。除本地演示外不要复用默认值：
+
+- 通过 `ORCH_AGENT_CREDENTIALS_FILE` 环境变量（或 `agent_credentials_file` 配置键）指向外部受保护凭据文件；或
+- 保留文件结构，将值保存为 `enc:` 前缀的密文，由 `A2AT_CRED_KEY` 中的 AES-GCM 密钥解密（由 workflow-engine SDK 的凭据加密能力提供）。
 
 生成密码哈希（file 模式）：
 ```bash
@@ -361,7 +381,7 @@ SAN 必须与客户端 URL 的主机匹配，IP 必须使用 `--ip`，仅设置 
    agent_registry_url=https://127.0.0.1:5000   # 如果注册中心也用了 HTTPS
    ```
 
-3. 在 `etc/conf/server.conf` 中设置 `client_verify_server=false`，跳过对其他服务（如注册中心）的证书校验（自签名证书场景）。
+3. 仅在其他服务（如注册中心）使用自签名证书的本地/开发联调环境中，才在 `etc/conf/server.conf` 中设置 `client_verify_server=false`；生产环境保持 `true` 并配置可信 CA。
 
 4. 重启后端：`python -m orchestrate.start`（或 `systemctl restart orchestration-center`）
 
@@ -377,6 +397,12 @@ SAN 必须与客户端 URL 的主机匹配，IP 必须使用 `--ip`，仅设置 
 
 HTTP 与 HTTPS 默认采用同样的账号认证。服务端 `verify_client=false` 或调用方 `verify=False` 不会关闭它；`verify_client=true` 还额外要求 TLS 客户端证书。旧直连接入可显式选 `bearer`（至少 32 字节的固定 `ORCH_API_TOKEN`）、`mtls`（HTTPS 验证客户端证书）或 `custom`，不自动回退。Nginx/Vite 代理的公开 API 始终验证原用户 Bearer，不能借代理证书放行匿名访问。详见[传输配置](docs/transport-runtime.md)。
 
+### Host Agent 访问编排中心
+
+内置 Host Agent 使用 `HOST_ORCHESTRATION_USERNAME` 与 `HOST_ORCHESTRATION_PASSWORD`，通过执行 SDK 访问中心的 PSOP 检索/详情 API。SDK 在两次调用间复用令牌，并在过期或一次请求被拒后重新获取。中心为远程时设置 `HOST_ORCHESTRATION_URL`；使用已有账号，并先完成任何强制初次改密。也可用 `HOST_ORCHESTRATION_TOKEN` 显式配置 Bearer 集成。账号凭据与固定 Token 互斥，且独立于 AgentCard 和注册中心凭据。
+
+校验 HTTPS 时设置 `client_verify_server=true`；可选 `HOST_ORCHESTRATION_CA_FILE`、`HOST_ORCHESTRATION_CLIENT_CERT`、`HOST_ORCHESTRATION_CLIENT_KEY`、`HOST_ORCHESTRATION_CLIENT_KEY_PASSWORD` 与 `HOST_ORCHESTRATION_CRL_FILE` 为登录和 PSOP 查询配置同一 TLS 身份。通用宿主可以通过 `HostAgentExecutor(workflow_repository=...)` 注入 `OrchestrationWorkflowRepository(auth_provider=..., ...)`（含已有的 OAuth2 provider）。无凭据时仍可执行快照；中心查询需要认证，缺失时返回 401。
+
 ### 认证接口
 
 | 方法 | 端点 | 说明 |
@@ -390,6 +416,8 @@ HTTP 与 HTTPS 默认采用同样的账号认证。服务端 `verify_client=fals
 | `GET` | `/rest/v1/orchestrate/auth/users` | 列出所有用户（仅 PostgreSQL/MySQL 模式） |
 | `DELETE` | `/rest/v1/orchestrate/auth/users/{username}` | 删除用户（admin 不可删除） |
 
+Portal 插件偏好路由（`GET`/`PUT /rest/v1/orchestrate/auth/plugins`）与白名单注册中心代理（`GET`/`POST /rest/v1/orchestrate/registry/{resource}`）见[接口清单](docs/zh/ENDPOINTS.md)。
+
 
 ## 配置速查
 
@@ -401,10 +429,18 @@ HTTP 与 HTTPS 默认采用同样的账号认证。服务端 `verify_client=fals
 | `etc/conf/db/mysql.json` | MySQL 连接配置——已加入 .gitignore；复制其 `.template`，通过 `MYSQL_PASSWORD` 注入密码，或全部使用环境变量；见 [MySQL 持久化配置](docs/zh/MySQL持久化配置.md) |
 | `.env` | 本地密钥 — 已加入 gitignore；模型定义见 `etc/config/models.yaml`。协商 SDK 也直接从这里读取 `A2AT_*` 变量（见下文） |
 | `etc/config/README_zh.md` | LLM 配置指南 |
+| `generate_selfsign_cert.py` | 自签名证书生成工具（RSA 3072） |
+| `workflow_engine.client.ssl_context` | 出站 HTTPS 客户端 SSL 上下文工厂（由 workflow-engine SDK 提供） |
+
+仅用于隔离 FIT 环境：设置 `ORCH_LOGIN_RATE_LIMIT=1000` 可覆盖 `flowcontrol.ratelimit.login`（默认每 IP 每分钟 5 次登录）；无效或非正整数回退为 5。不要将该覆盖值部署到生产。见[存储与多实例部署](docs/zh/存储与多实例部署.md)。
 
 ## LLM 配置
 
 模型定义放在本地（已加入 gitignore）的 `etc/config/models.yaml`，密钥从进程环境变量或仓库根目录的 `.env` 获取，进程环境优先。`models:` 下的每个键是一种能力（`chat`、`embed`、`rerank`，或由已注册 Profile 支持的其它名称）；条目中用 `model`、`url` 描述端点，并用 `api_key_env` 填写**保存密钥的环境变量名**——文件中不写密钥。兼容 OpenAI 的接口使用默认的 `openai_compatible` profile（`openai` 为旧别名）；AOC 签名接口使用 `aoc_signed` profile，并在 `auth` 下填写 `app_key_env`、`app_secret_env`。完整说明见 [LLM 配置指南](etc/config/README_zh.md)、[`models.yaml.example`](etc/config/models.yaml.example) 和 [`.env.example`](.env.example)。
+
+```dotenv
+LLM_CHAT_API_KEY=your-secret
+```
 
 现有 `.env` 中的模型配置运行 `python -m scripts.migrate_llm_config` 迁移；仍在旧 JSON 中的配置运行 `python -m scripts.migrate_legacy_llm_json`。两种方式都不会输出密钥；遇到冲突会中止，旧 JSON 的自定义协议模板需先实现 Profile。
 
@@ -427,13 +463,28 @@ A2AT_LLM_BASE_URL=https://api.deepseek.com
 
 workflow-engine 不初始化已废弃的协商状态机。上述配置与上文的 `LLM_CHAT_*` 相互独立，两者之间没有自动派生关系。
 
+该集成要求 `workflow-exec-engine>=0.1.3,<0.2` 与 `a2a-t-sdk>=1.2.0,<2`，与 `pyproject.toml` 一致。
+`a2a-t-sdk` 1.2.x 已在 PyPI 发布；`workflow-exec-engine` 0.1.3 尚未发布，`requirements.txt`
+暂按候选提交 `f5012af` 从项目仓库安装。当前中心从该引擎 SDK 导入 `agent_card_name`，已发布的
+0.1.2 wheel 不提供该符号，不能改用旧版 wheel。0.1.0 与 0.0.9 包不包含管理认证 API。
+
 ## 文档导航
+
+[全部文档](docs/README.md) · [实际接口清单](docs/zh/ENDPOINTS.md) · [宿主上报与回放](docs/design/psop-execution-reporting.md)
 
 | 文档 | 说明 |
 |------|------|
 | [用户指南](docs/zh/用户指南.md) | 特性介绍、使用场景、快速入门、FAQ |
 | [API 参考](docs/zh/编排中心API参考.md) | 完整 REST API 规范 |
 | [开发指南](docs/zh/开发指南.md) | 自定义处理器、LLM 模块、扩展开发 |
+| [角色绑定技术试点](docs/zh/角色绑定技术试点.md) | 角色派发契约、Host 校验、策略上下文与技术限制 |
+| [REQ74 角色执行契约](docs/zh/REQ74角色执行预览与执行接口契约.md) | 预览/执行契约、指纹与部署准入门禁 |
+| [执行上报与回放](docs/design/psop-execution-reporting.md) | 宿主上报、事件回放与保留策略 |
+| [存储与多实例部署](docs/zh/存储与多实例部署.md) | 统一存储、SQL 会话与部署边界 |
+| [持久任务接口评估](docs/design/durable-runs-assessment.md) | 为何暂不开放独立 `/runs` 路由 |
+| [安全设计](docs/design/security-design.md) | 历史安全提案（非当前行为） |
+| [传输配置](docs/transport-runtime.md) | 传输、认证与容器边界 |
+| [数据库配置](docs/database-configuration.md) | 数据库连接档案与密钥引用 |
 | [GCP 部署指南](docs/zh/编排中心GCP容器化部署指南.md) | 历史 GCP 指南——当前一键入口不受支持 |
 | [设计文档](docs/DESIGN.md) | 系统架构与设计 |
 | [前端 README](workflow-designer/README.md) | 工作流设计器技术栈与开发 |
@@ -447,20 +498,53 @@ workflow-engine 不初始化已废弃的协商状态机。上述配置与上文�
 
 编排中心负责工作流设计/存储和事件转发；Host Agent 是 SDK 执行宿主，负责业务回调和实际 DAG 执行。样例不是生产领域逻辑。Task-T 随单任务结束，Authorization-T 是一次性操作，Notification-T 通道独立且不随通知结果状态关闭，有心跳应保持，直到取消、异常断流或宿主关闭。
 
-沙箱通过 stub 回调验证工作流结构与业务样例，不代表真实 Agent、授权系统、模型或网络已可用。验证前准备 stub 模板，运行后检查报告与事件，取消/删除接口区分运行中取消和已完成报告删除。完整路径、请求体与状态见 [API 第 8 节](docs/zh/编排中心API参考.md#8-沙箱验证接口)。
+启动示例 Host Agent：
 
-## 容器部署前置条件
+```bash
+python -m samples.start_agents_server
+```
 
-根目录 Compose 是本地部署基线，不是一条命令即可验收的生产方案。需先准备共享 `openan-net`、
-可访问的注册中心、`ORCH_ACCESS_PASSWORD` 哈希、`etc/config/models.yaml` 和其引用的环境秘密。
-文件不存在时复制公开模板，不覆盖现场配置；运行配置、证书和真实 `.env` 不进入镜像或 Git。
-该哈希值包含 `$`，写入 Compose 的 `.env` 或 YAML 时须将每个 `$` 写为 `$$`。
-根 Compose 默认后端 HTTP、注册中心 URL 为 `http://openan-registry-center:5000`，前端为
-`http://localhost:3003`；这不代表服务所有启动方式都默认 HTTP，也不表示免登录。
-`docker compose up -d --build` 前须核对端口、卷权限和注册中心独立 Token。
-dev overlay 的样例模型仍挂载 legacy 路径，使用新目录时显式设置 `LLM_CONFIG_HOST_FILE` 为现存 YAML 文件。
-HTTPS 需另配 SAN、CA、代理/探针与 mTLS 客户端身份，详见 [传输契约](docs/transport-runtime.md)。
-容器健康不等于真实模型、Agent 和工作流已验收。
+沙箱验证与正式执行分离：
+
+1. **静态校验**检查 DAG 结构、`context_from` 祖先、Agent/Skill 匹配与 Task-T/Negotiation-T 声明。
+2. **Stub 执行**复用真实 Workflow Engine 调度路径，但用本地生成的 Stub 响应替代远端 A2A 调用。
+3. **报告**记录 pass/warning/fail、执行路径、上下文轨迹、Stub 交互、风险与建议。
+4. **编辑器快照**允许导入的工作流或带未保存修改的已保存工作流携带当前 `psop` 验证；工具栏入口只在存在工作流 ID 时显示，新建空白画布需先保存。角色工作流不能使用实例沙箱，返回 HTTP 422 `ROLE_SANDBOX_NOT_SUPPORTED`。
+5. **报告语言**跟随启动请求的 `zh`/`en`；后端文案来自 `orchestrate/sandbox/locales`。
+
+沙箱通过只表示结构和调度逻辑可运行，不代表真实 Agent、授权系统、模型或网络已可用。验证前准备 stub 模板，运行后检查报告与事件，取消/删除接口区分运行中取消和已完成报告删除。完整路径、请求体与状态见 [API 第 8 节](docs/zh/编排中心API参考.md#8-沙箱验证接口)。
+
+## 容器部署
+
+根目录 Compose 是本地部署基线，不是无人值守的生产安装器。请先在共享 `openan-net` 网络上启动
+[注册中心](https://github.com/project-openan/registry-center)，或配置可达的 `AGENT_REGISTRY_URL`。
+
+执行 `docker compose up -d --build` 前：
+
+1. 如不存在则创建网络：`docker network create openan-net`。
+2. 通过受保护的部署环境提供 `ORCH_ACCESS_PASSWORD`（`generate_access_password.py` 输出的哈希）。
+   不要把密码/哈希写入镜像或提交真实 `.env`。值包含 `$`，写入 Compose 的 `.env` 或 YAML 时每个 `$` 写成 `$$`。
+3. 准备 `etc/config/models.yaml` 及其引用的环境秘密；使用其他宿主机文件时设置 `LLM_CONFIG_HOST_FILE`。按需配置注册中心独立访问 Token。
+4. 暴露前复核所有环境默认值、端口绑定与卷权限。
+
+基础 Compose 后端默认 HTTP（`ORCH_ENABLE_HTTPS=false`），注册中心 URL 默认
+`http://openan-registry-center:5000`；这些是 Compose 的显式覆盖，不是服务通用默认值。前端在
+`http://localhost:3003` 提供并代理同源 `/api/orchestrate/`；内部浏览器 API 使用登录会话，公开
+`/api/v1/*` 使用 Bearer。
+
+HTTPS 需准备 TLS/CA 材料、匹配的 SAN（启用 mTLS 时还需客户端证书）；后端、代理、探针和出站注册中心
+TLS 分别配置。跳过对端校验不会移除登录或注册中心认证。详见[传输契约](docs/transport-runtime.md)与
+[MySQL/容器指南](docs/zh/MySQL持久化配置.md)；根目录文件本身不构成生产验收。
+
+开发 overlay 会启动示例 Agent：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose-dev.yml up -d --build
+```
+
+overlay 当前挂载旧模型路径；显式将 `LLM_CONFIG_HOST_FILE` 指向已准备的规范 YAML 文件，使宿主机来源
+是现存文件而不是新创建的目录。样例端点声明 `SAMPLE_AGENTS_HOST=sample-agents`；不要同时用宿主机
+样例进程向同一注册中心注册。样例仅用于演示，不是生产 Agent。容器启动成功不代表模型可达或工作流可执行。
 
 ## 许可证
 

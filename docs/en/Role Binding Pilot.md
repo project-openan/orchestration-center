@@ -1,5 +1,7 @@
 # Role binding technical pilot
 
+> 中文版本：[中文](../zh/%E8%A7%92%E8%89%B2%E7%BB%91%E5%AE%9A%E6%8A%80%E6%9C%AF%E8%AF%95%E7%82%B9.md)
+
 Role templates contain stable role and skill IDs. The center resolves them to
 instances before dispatch. The Host verifies the frozen result and passes an
 instance workflow to the existing workflow-engine SDK. The SDK is unchanged.
@@ -7,19 +9,26 @@ instance workflow to the existing workflow-engine SDK. The SDK is unchanged.
 This pilot proves routing and transport behavior. It does not certify network
 optimization capability or provide production admission for autonomous agents.
 
-## Viewing and saving role templates
+## Editing and saving role templates
 
 The designer preserves catalog/version metadata, original task IDs, role/skill
 IDs, binding groups, step dependencies and context references when opening and
 saving role or mixed role/instance templates. Import conversion leaves the
 source object unchanged; canvas-only properties are excluded from saved PSOPs.
 
-Any workflow containing a role task has read-only graph structure and task
-content, including its instance tasks. Users can select, inspect, move and zoom
-nodes, and change the workflow name, description and tags in the save dialog.
-Deletion, reconnecting edges, merging nodes, dropping agents, clearing the
-canvas and replacing skills are blocked. Ordinary instance workflows retain
-their existing editing behavior.
+Pure role workflows are editable when their exact catalog release is available:
+users can add role tasks from the approved role/skill palette, connect steps,
+delete tasks or nodes, and edit step names, task descriptions, roles and
+skills. A role canvas cannot add instance tasks or `SelfLoop` steps, and draft
+skills or unapproved references cannot be added; binding groups are preserved
+as-is with no authoring UI. Saving revalidates role references against the
+catalog and CatalogGate, and an invalid save is rejected without broadcasting a
+success event. Instance workflows retain their existing editing behavior. Mixed
+role/instance workflows have a read-only structure, while role task content and
+workflow name, description and tags can be corrected when the catalog is
+available. When the exact catalog release is unavailable or empty, a role
+workflow opens with a read-only structure; the UI keeps original IDs visible
+and disables role/skill editing, and Download design JSON remains available.
 
 Execution state is projected onto the original role graph by original task ID.
 Resolved instance/skill details are displayed separately; they do not replace
@@ -27,22 +36,25 @@ the saved role identity. Resolution evidence and structured rejection reasons
 are shown in the execution timeline. Errors identify canvas steps only through
 exact original task IDs; an unmapped SDK task ID remains a workflow-level error.
 
-Role workflows cannot use the current instance-only sandbox. The button
-explains this restriction, and direct sandbox requests return HTTP 422 with
+Role workflows cannot use the current instance-only sandbox. The editor toolbar
+button is disabled and explains this restriction, and any direct sandbox request
+(including the detail-page entry) returns HTTP 422 with
 `ROLE_SANDBOX_NOT_SUPPORTED` before registry access or execution scheduling.
 Instance sandbox behavior is unchanged. Display names come from the approved
 projection of the template's exact catalog release, while IDs and versions
 remain visible and are used for serialization. If that release is unavailable,
-the designer retains the original IDs and shows a notice. The save dialog also
-offers **Download design JSON**, which works without catalog access or saving.
+the designer retains the original IDs, disables role/skill editing and shows a
+notice. The save dialog also offers **Download design JSON**, which works
+without catalog access or saving.
 
 ## Generating role workflows
 
 Both intent and PreFlow/SOP generation support `binding: "role"` and an optional
 `catalog_version`. Omitting `binding` in an API request preserves instance
 generation. The frontend generation selector defaults to **Role binding**; users can
-explicitly select **Instance binding**. The graph builder retains its existing
-instance editing behavior. Existing workflows keep their original binding mode.
+explicitly select **Instance binding**. The graph builder opens the role or
+instance editing palette according to the selected generation mode. Existing
+workflows keep their original binding mode.
 
 Role generation does not load AgentCards or query the instance registry. It
 uses only approved roles and approved skills from `role_catalog_path`. New
@@ -104,10 +116,24 @@ deployment's secret mechanism. It is not read from `server.conf`. The Host also
 accepts explicit injection through `HostAgentConfig.role_dispatch_key`, whose
 value is excluded from the configuration's `repr`.
 
+Execution also requires deployment admission on both sides: set
+`role_execution_mode=pilot` and `deployment_environment` to `technical_pilot`,
+`development` or `testing` in `etc/conf/server.conf`. The defaults
+(`role_execution_mode=disabled`, `deployment_environment=production`) keep role
+execution closed, and the dispatch key authenticates messages without granting
+capability. The center checks admission before resolving any execution
+(`ROLE_EXECUTION_NOT_ENABLED` with reasons); the Host checks it before verifying
+the dispatch proof (`ROLE_EXECUTION_NOT_ADMITTED`). Preview remains available and
+reports `execution_admission`. Production deployments must keep this gate closed.
+See the [REQ74 role execution contract](REQ74-role-execution.md) and
+`etc/conf/server.conf.example`.
+
 Without a usable key, the center returns `ROLE_EXECUTION_NOT_ENABLED` before
-creating transport. This default is unchanged. Upgrade both center and Host
-together before enabling the pilot. The separate wireless pilot sample catalog remains draft and
-does not authorize execution; tests use separate synthetic approved fixtures.
+creating transport. Even with a usable key, the deployment admission above must
+pass; otherwise the center likewise returns `ROLE_EXECUTION_NOT_ENABLED`. The
+default remains closed. Upgrade both center and Host together before enabling
+the pilot. The separate wireless pilot sample catalog remains draft and does
+not authorize execution; tests use separate synthetic approved fixtures.
 
 Role candidates may declare multiple interfaces, a complete authentication
 declaration and required extensions. The projection admits a candidate when

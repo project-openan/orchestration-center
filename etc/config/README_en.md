@@ -1,5 +1,7 @@
 # Model configuration
 
+> 中文版本：[中文](README_zh.md)
+
 Model definitions live in `etc/config/models.yaml`, a local file that Git
 ignores — copy [`models.yaml.example`](models.yaml.example) to start. Secrets
 never live there: a field names the environment variable that holds the value.

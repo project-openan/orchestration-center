@@ -29,6 +29,8 @@ SPDX-License-Identifier: Apache-2.0
 | `project-openan/workflow-engine-sdk-python` | `0.1.1` | — |
 | `project-openan/workflow-engine-sdk-java` | `workflow-engine` 模块 `LoadPsop` | — |
 
+该基线与依赖版本只用于定位本文引用的符号；当前依赖要求以 `pyproject.toml` 和 `requirements.txt` 为准（2026-12：`workflow-exec-engine>=0.1.3,<0.2` 候选、`a2a-t-sdk>=1.2.0,<2`）。本文为待评审的目标边界，不代表当前全部已实现。
+
 **触发背景:** orchestration-center issue #208（江苏移动现场）。工作流“执行成功”但执行中心无历史、无结果。客户附上的那条记录，是编排中心把 PSOP 派发给了域智能体而不是宿主；同一时段由中心派发给宿主的执行是正常的——两类记录混在同一个列表里，暴露的正是“谁来决定执行者”这条边界不清。
 
 ## 0. 摘要
@@ -281,4 +283,3 @@ sequenceDiagram
 | D1 | 默认执行模式选 `observer` 还是 `center_proxy` | `observer`。代理启动只保留给演示与排障，并在 UI 上显式标注 |
 | D2 | 宿主能力用 AgentCard skill 还是 A2A 扩展 URI 声明 | skill（`workflow-host`）。无需协议改动，现有卡片加载链路可直接读；将来需要更强语义再升级为扩展 |
 | D3 | 执行记录的事实源放在宿主还是中心 | 宿主（发起方）；中心只存展示副本，按 `execution_id` 幂等 |
-

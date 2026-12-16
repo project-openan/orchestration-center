@@ -19,6 +19,8 @@ SPDX-License-Identifier: Apache-2.0
 
 # 编排中心API参考
 
+> English version: [English](../en/Orchestration%20Center%20API%20Reference.md)
+
 ## 使用前必读
 
 ### 简介
@@ -28,15 +30,15 @@ SPDX-License-Identifier: Apache-2.0
   - **SOP 编排**：上传 PDF/TXT/MD 文件或提交自然语言 SOP 步骤，自动生成 PSOP 工作流。
   - **意图编排**：提交自然语言任务意图，由 LLM 自主规划生成 PSOP 工作流。
   - **检索工作流**：提交自然语言意图，匹配平台内已有工作流，返回最相关的 TopN 个工作流（含 ID、名称、描述等）。
-  - **按意图检索并执行**：提交任务描述，检索已有工作流并执行，通过 SSE 推送进度与结果；无匹配时不会自动生成，默认 Host 通过 SSE `error` 报错。
+  - **按意图检索并执行**：提交任务描述，检索已有工作流并执行，通过 SSE 推送进度与结果；无匹配时不会自动生成，中心通过 SSE `error` 报错，不向 Host 下发裸意图。
   - **执行指定工作流**：根据已知的 PSOP ID 启动执行，通过 SSE 实时推送执行进度与结果。
   - **查询执行结果**：根据执行 ID 获取工作流执行记录的详细信息。
 
-  公开集成接口使用 **`/api/v1`**。内部浏览器/沙箱接口使用 **`/rest/v1/orchestrate`**；下文完整路径不要再拼接 `/api/v1`。
+  公开集成接口使用 **`/api/v1`**。内部浏览器/沙箱接口使用 **`/rest/v1/orchestrate`**；下文完整路径不要再拼接 `/api/v1`。随服务 OpenAPI 校验的完整方法/路径清单见[接口清单](ENDPOINTS.md)；本参考说明主要接口的契约、字段与示例。
 
 ### 响应格式
 
-  所有接口（除 SSE 流式接口外）统一返回以下 JSON 结构：
+  多数业务接口（除 SSE 流式接口外）返回以下 JSON 结构。例外：`POST /api/v1/auth/token` 返回裸 `access_token` 对象，`POST /api/v1/auth/logout` 返回 `{"revoked":true}`，执行事件上报接口 `/api/v1/execution-events` 返回裸确认对象（错误为 `application/problem+json`），执行事件分页返回 `{events,next_cursor}`，`GET /health` 返回 `{"status":"ok"}`，BPMN 接口返回 `application/xml`。
 
   | 参数名称  | 类型     | 描述                                      |
   |-----------|----------|-------------------------------------------|
@@ -50,13 +52,16 @@ SPDX-License-Identifier: Apache-2.0
   | 参数名称 | 类型    | 描述                                        |
   |----------|---------|---------------------------------------------|
   | code     | integer | HTTP 状态码（如 400、404、422、500）        |
-  | message  | string  | 错误描述信息                                 |
+  | message  | string 或 object | 错误描述信息；角色生成使用 `{code, message}` |
   | status   | string  | `"error"`                                    |
   | data     | object  | `null`                                       |
 
 ### 约束与限制
 
-  - 各接口均受并发控制（Semaphore）与令牌桶限流（RateLimiter）双重保护，详见各接口约束。
+  - 业务接口按路由配置并发控制（Semaphore）与移动窗口限流（MovingWindowRateLimiter），详见各接口约束。
+  - 限流与并发键在 `etc/conf/server.properties` 中配置：限流键为 `flowcontrol.ratelimit.<op>`，内部路由并发信号量为 `flowcontrol.parallelism.<op>`。外部 `/api/v1` 的 SOP、意图与执行接口并发信号量当前复用对应的 `flowcontrol.ratelimit.plan`、`flowcontrol.ratelimit.generate_psop`、`flowcontrol.ratelimit.start_process_stream`。默认值见该文件。
+  - 受 `RateLimiter` 保护的接口超限时返回 HTTP 429；请求模型/参数校验失败返回 HTTP 422（个别接口显式使用 400，或对特定输入按接口说明返回 500）；各接口错误码表未单独列出的服务器异常返回 HTTP 500。
+  - 实例模式的 SOP、意图与执行接口在注册中心没有可用 Agent 时可能返回 404，注册中心不可用时返回 503；执行接口在建立 SSE 之前也可能返回这些状态。
   - 服务端口默认为 **5001**。
 
 ---
@@ -68,7 +73,7 @@ SPDX-License-Identifier: Apache-2.0
 - **数据库模式（PostgreSQL/MySQL）**：用户存储在数据库中，使用版本化密码哈希。支持用户管理；自助注册默认关闭，可通过 `auth.register.enabled=true` 显式开启。
 - **文件模式**：通过 `server.conf` 的 `access_password` 配置单一密码，用户名固定为 `admin`。
 
-HTTP 与 HTTPS 均强制认证。file 模式须配置密码哈希；SQL 空用户库首次引导须提供 `OC_ADMIN_INITIAL_PASSWORD` 或 `admin_initial_password_file`。缺配置拒绝启动，账号后端故障返回 503 而非放行匿名请求。首次在网页完成改密并重新登录后，才能获取公开 API Token。
+HTTP 与 HTTPS 均强制认证。file 模式须配置密码哈希；SQL 空用户库首次引导须提供 `OC_ADMIN_INITIAL_PASSWORD` 或 `admin_initial_password_file`。缺配置拒绝启动，账号后端故障返回 503 而非放行匿名请求。SQL 首次引导创建的 `admin` 须先在网页完成改密并重新登录，才能获取公开 API Token；file 模式没有该强制改密步骤。
 
 **登录：**
 ```bash
@@ -76,9 +81,9 @@ curl -X POST https://127.0.0.1:5001/rest/v1/orchestrate/auth/login \
   -H "Content-Type: application/json" \
   -d '{"username":"admin","password":"<明文密码>"}'
 ```
-密码经 TLS 明文发送，由后端负责哈希。登录成功后会话令牌通过 `HttpOnly` Cookie 下发，响应体本身不含令牌：
+密码随登录请求正文发送（生产应使用 HTTPS 保证传输机密性），由后端负责哈希。登录成功后会话令牌通过 `HttpOnly` Cookie 下发，响应体本身不含令牌。SQL 模式在存在用户表时额外返回 `must_change_password`；文件模式不返回该字段：
 ```json
-{"code": 200, "data": {"auth_required": true, "expires_in": 43200, "username": "admin", "role": "admin"}}
+{"code": 200, "data": {"auth_required": true, "expires_in": 43200, "username": "admin", "role": "admin", "must_change_password": false}}
 ```
 
 **携带令牌的请求**（浏览器会自动携带会话 Cookie；非浏览器客户端可改用请求头）：
@@ -111,7 +116,8 @@ curl -X POST https://127.0.0.1:5001/api/v1/auth/token \
 
 访问公开 `/api/v1/*` 时传 `Authorization: Bearer <令牌>`，Cookie 单独携带和 URL Token 均不授权。
 `POST /api/v1/auth/logout` 携带该请求头撤销该 Token。改密、删除账号撤销全部会话；Token 按 TTL
-过期，服务重启后需重新登录。强制初次改密的账号须先通过网页登录完成改密；两种登录共用每 IP 限流。
+过期。SQL 模式会话保存在共享数据库，重启后仍有效并可跨副本使用；文件模式重启后需重新登录。
+强制初次改密的账号须先通过网页登录完成改密；两种登录共用每 IP 限流。
 这是自有账号登录，不是 OAuth2 授权服务器。通过网页代理访问时路径前加 `/api/orchestrate`，保留原用户
 Bearer；代理客户端证书不代表原用户。
 
@@ -133,8 +139,8 @@ HTTP/HTTPS 采用相同的账号认证；`verify_client=true` 额外要求 TLS �
   - 文件上传模式：仅支持 PDF、TXT、MD 格式，文件名须匹配 `^[\w\-. ]{1,128}\.(pdf|txt|md)$`。
   - 单文件不超过 100 MB。
   - PDF 文件须以 `%PDF-` 开头（magic bytes 校验）。
-  - 限流标识：`sop_orchestrate`，速率由 `FLOW_CTL_PLAN` 配置决定。
-  - 单实例上该接口最大并发数由 `server.conf` 中 `FLOW_CTL_PLAN` 配置决定。
+  - 限流标识：`sop_orchestrate`，速率由 `flowcontrol.ratelimit.plan` 决定。
+  - 单实例并发信号量当前复用同一 `flowcontrol.ratelimit.plan` 键（`etc/conf/server.properties`，代码默认 10）。
 
 - 调用方法
 
@@ -152,6 +158,8 @@ HTTP/HTTPS 采用相同的账号认证；`verify_client=true` 额外要求 TLS �
     |----------|----------|--------|-----------------|--------|-----------------------------|
     | file     | 否       | file   | PDF/TXT/MD 文件  | -      | 待解析的解决方案包文件       |
     | name     | 否       | string | -               | -      | 可选的工作流名称            |
+    | binding | 否 | string | `instance` 或 `role` | `instance` | 生成模式 |
+    | catalog_version | 否 | string | 精确发布版本 | - | 仅 `binding=role` 时有效 |
 
     **模式 B：JSON 请求体（application/json）**
 
@@ -159,6 +167,8 @@ HTTP/HTTPS 采用相同的账号认证；`verify_client=true` 额外要求 TLS �
     |-------------|----------|--------|------|--------|---------------------------|
     | sop_content | 是       | string | -    | -      | 自然语言 SOP 步骤（Markdown） |
     | name        | 否       | string | -    | -      | 可选的工作流名称           |
+    | binding | 否 | string | `instance` 或 `role` | `instance` | 生成模式 |
+    | catalog_version | 否 | string | 精确发布版本 | - | 仅 `binding=role` 时有效 |
 
     > **优先级**：若同时提供文件与 JSON 请求体，文件优先。
 
@@ -166,7 +176,7 @@ HTTP/HTTPS 采用相同的账号认证；`verify_client=true` 额外要求 TLS �
 
     **文件上传：**
 
-    ```
+    ```http
     POST /api/v1/orchestrate/sop HTTP/1.1
     Host: your-host:5001
     Content-Type: multipart/form-data; boundary=----WebKitFormBoundary
@@ -210,7 +220,9 @@ HTTP/HTTPS 采用相同的账号认证；`verify_client=true` 额外要求 TLS �
 
 - 响应示例
 
-    ```json
+    以下示例用 `...` 省略嵌套内容。
+
+    ```text
     {
         "code": 201,
         "message": "PSOP generated and saved",
@@ -253,8 +265,8 @@ JSON 请求先校验生成选项（422），再判断内容是否为空或仅含
 
 - 接口约束
 
-  - 限流标识：`intent_orchestrate`，速率由 `FLOW_CTL_GENERATE_PSOP` 配置决定。
-  - 单实例上该接口最大并发数由 `server.conf` 中 `FLOW_CTL_GENERATE_PSOP` 配置决定。
+  - 限流标识：`intent_orchestrate`，速率由 `flowcontrol.ratelimit.generate_psop` 决定。
+  - 单实例并发信号量当前复用同一 `flowcontrol.ratelimit.generate_psop` 键（代码默认 10）。
 
 - 调用方法
 
@@ -272,6 +284,8 @@ JSON 请求先校验生成选项（422），再判断内容是否为空或仅含
     |----------|----------|--------|------|--------|----------------------------|
     | intent   | 是       | string | -    | -      | 自然语言任务意图描述        |
     | name     | 否       | string | -    | -      | 可选的工作流名称            |
+    | binding | 否 | string | `instance` 或 `role` | `instance` | 生成模式 |
+    | catalog_version | 否 | string | 精确发布版本 | - | 仅 `binding=role` 时有效 |
 
 - 请求示例
 
@@ -298,7 +312,9 @@ JSON 请求先校验生成选项（422），再判断内容是否为空或仅含
 
 - 响应示例
 
-    ```json
+    以下示例用 `...` 省略嵌套内容。
+
+    ```text
     {
         "code": 201,
         "message": "PSOP generated and saved",
@@ -324,6 +340,28 @@ JSON 请求先校验生成选项（422），再判断内容是否为空或仅含
 
 ---
 
+### 第 1、2 节共用：角色生成契约
+
+`binding=role` 使用已批准的角色/技能定义，不需要任何已注册实例。`catalog_version` 选择精确的已配置发布版本；省略时仅对本次新请求选择当前配置的目录文件。不进行目录或实例回退。显式的模型冲突、缺失或重复动作以及任务身份变化均会导致校验失败。生成与保存校验共享固定的请求快照；保存前目录内容变化会使请求失败，而不是降级为成功。
+
+例如，意图请求可包含：
+
+```json
+{"intent":"Analyze the service","binding":"role","catalog_version":"approved-release-v1"}
+```
+
+SOP 文件在 multipart 表单字段中携带相同选项；SOP JSON 将选项与 `sop_content` 并列提交。成功的角色 PSOP 包含 `catalog_version` 以及任务级 `binding`、`agent`（角色 ID）、`role_version`、`skill`（技能 ID）和 `task_id`。既有角色/实例混合模板仍可保存和执行，但新的角色生成只产生角色任务。
+
+校验失败使用 HTTP 422，并在常规信封的 `message` 中返回结构化错误，例如：
+
+```json
+{"code":422,"status":"error","message":{"code":"INVALID_ROLE_SKILL","message":"Model selected an unapproved role/version/skill reference"},"data":null}
+```
+
+生成错误码为 `CATALOG_VERSION_UNAVAILABLE`、`NO_APPROVED_ROLE_SKILL`、`INVALID_ROLE_SKILL` 和 `INVALID_GENERATED_WORKFLOW`。非法的模式/版本参数组合同样返回 422。模型/服务故障仍为服务端错误（500），不记为生成内容校验失败。配置与限制见[角色绑定技术试点](角色绑定技术试点.md)。
+
+---
+
 ## 3. 检索工作流接口
 
 - 典型场景
@@ -336,7 +374,7 @@ JSON 请求先校验生成选项（422），再判断内容是否为空或仅含
 
 - 接口约束
 
-  - 限流标识：`retrieve_by_intent`，速率由 `FLOW_CTL_RETRIEVE_PSOP` 配置决定。
+  - 限流标识：`retrieve_by_intent`，速率由 `flowcontrol.ratelimit.retrieve_psop` 决定。
 
 - 调用方法
 
@@ -387,10 +425,14 @@ JSON 请求先校验生成选项（422），再判断内容是否为空或仅含
     | name             | string           | 工作流名称                                    |
     | description      | string \| null   | 工作流简要描述                                |
     | tags             | array[string]    | 标签列表                                      |
+    | source           | string \| null   | 创建方式：`graph_editor`、`ai_intent`、`solution_package` 或 `template` |
+    | creator          | string \| null   | 创建者用户名，或系统导入标记                  |
     | created_at       | string (ISO8601) | 创建时间戳                                    |
     | score            | float            | 相关度评分（0~1），值越大表示匹配度越高        |
     | user_intent      | string \| null   | 生成该工作流时的原始用户意图                  |
     | related_preflow  | string \| null   | 关联的 PreFlow ID                             |
+    | tasks_summary    | string \| null   | 步骤/任务要点摘要                              |
+    | binding          | string \| null   | 生成绑定方式：`role` 或 `instance`；旧记录可为 null |
 
 - 响应示例
 
@@ -406,9 +448,14 @@ JSON 请求先校验生成选项（422），再判断内容是否为空或仅含
                 "name": "网络故障根因分析",
                 "description": "自动化网络故障定位与根因分析工作流",
                 "tags": ["网络", "故障", "诊断"],
+                "source": "ai_intent",
+                "creator": "admin",
                 "created_at": "2026-05-20T09:15:00.000000",
+                "score": 0.92,
                 "user_intent": "帮我分析网络中断原因",
-                "related_preflow": null
+                "related_preflow": null,
+                "tasks_summary": "采集告警 → 定位根因 → 输出报告",
+                "binding": "instance"
             },
             {
                 "workflow_id": "e5f6g7h8-...",
@@ -416,9 +463,14 @@ JSON 请求先校验生成选项（422），再判断内容是否为空或仅含
                 "name": "SPN故障处理",
                 "description": "SPN设备故障检测与恢复流程",
                 "tags": ["SPN", "故障", "恢复"],
+                "source": "solution_package",
+                "creator": "系统",
                 "created_at": "2026-05-18T14:30:00.000000",
+                "score": 0.87,
                 "user_intent": "SPN故障定位和处理",
-                "related_preflow": null
+                "related_preflow": null,
+                "tasks_summary": "检测 SPN 故障 → 恢复业务",
+                "binding": "role"
             }
         ]
     }
@@ -444,7 +496,7 @@ JSON 请求先校验生成选项（422），再判断内容是否为空或仅含
 
 - 接口约束
 
-  - 限流标识：`get_workflow`，速率由 `FLOW_CTL_ONE_PSOP` 配置决定。
+  - 限流标识：`get_workflow`，速率由 `flowcontrol.ratelimit.one_psop` 决定。
 
 - 调用方法
 
@@ -459,10 +511,11 @@ JSON 请求先校验生成选项（422），再判断内容是否为空或仅含
   | 参数名  | 类型   | 必填 | 位置 | 描述                |
   |--------|--------|------|------|---------------------|
   | psop_id | string | 是   | path | PSOP 工作流唯一标识  |
+  | revision | string | 否 | query | 精确快照修订（64 位十六进制）；启用执行观察时按快照读取，关闭时仍须等于当前内容修订，否则返回 404 |
 
 - 请求示例
 
-  ```
+  ```http
   GET /api/v1/orchestrate/psop/06cb53d9-de27-4adf-9898-2eae5afcf888
   ```
 
@@ -470,11 +523,14 @@ JSON 请求先校验生成选项（422），再判断内容是否为空或仅含
 
   详见 [PSOP 数据结构](#附录-apsop-数据结构)。
 
+  传入 `revision` 且启用执行观察时，返回该修订的定义与元数据（含 `revision`，授权身份还可能收到 `execution_reporting_source`），找不到返回 404；未启用执行观察时，`revision` 必须等于当前 PSOP 的内容修订（`psop_revision`），否则返回 404，匹配时返回当前定义并附带 `revision`。详见第 9 节。
+
 - 错误码
 
   | 状态码 | 说明                  |
   |--------|-----------------------|
-  | 404    | 指定 ID 的工作流不存在 |
+  | 404    | 指定 ID（或指定 revision）的工作流不存在 |
+  | 422    | `revision` 不是 64 位十六进制字符串 |
   | 500    | 服务器内部错误         |
 
 ---
@@ -491,7 +547,7 @@ JSON 请求先校验生成选项（422），再判断内容是否为空或仅含
 
 - 接口约束
 
-  - 限流标识：`get_workflow`，速率由 `FLOW_CTL_ONE_PSOP` 配置决定。
+  - 限流标识：`get_workflow`，速率由 `flowcontrol.ratelimit.one_psop` 决定。
   - 响应为 `application/xml`（BPMN 2.0 文档），不是第 1.3 节的 JSON 信封。
 
 - 调用方法
@@ -510,7 +566,7 @@ JSON 请求先校验生成选项（422），再判断内容是否为空或仅含
 
 - 请求示例
 
-  ```
+  ```http
   GET /api/v1/orchestrate/psop/06cb53d9-de27-4adf-9898-2eae5afcf888/bpmn
   ```
 
@@ -541,7 +597,9 @@ JSON 请求先校验生成选项（422），再判断内容是否为空或仅含
 
 编排中心不生成 `init`，也不保证发送命名 `event: close` 或 JSON `close` 帧。通过传输 EOF 判断连接结束；没有执行终态的 EOF 不能视为成功。心跳只表示连接活跃。这里是单任务执行流，不是与任务状态无关的独立 Notification-T 订阅。
 
-执行记录只保存有界事件尾部（当前上限 1000），丢弃早期事件时在 events 数组头部增加 type=events_truncated、data.dropped 标记事件（最多 1000 条保留事件加该标记）。转发层不重建完整 `execution_history`，该字段可能为空，不能承诺完整回放。
+`step_failed` 不是执行终态：该步骤在 `execution_history` 中标记为 `failed`（如有则附带 `error`/`error_code`），同批并行兄弟步骤仍会完成并保留结果，整体结果以最终终态事件为准。
+
+执行记录只保存有界事件尾部（当前上限 1000），丢弃早期事件时在 events 数组头部增加 type=events_truncated、data.dropped 标记事件（最多 1000 条保留事件加该标记）。转发层按步骤汇总 `execution_history`（`step`、`tasks`、`status`，失败步骤含 `error`/`error_code`），但这不是完整回放，事件队列溢出或截断时历史可能不完整。
 
 ### 解析示例（Python）
 
@@ -584,12 +642,12 @@ if not terminal:
 
 - 功能描述
 
-    接收任务描述，检索已有 PSOP，并把选中的 ID 与快照下发给 Host Agent 执行。此接口不会自动生成或保存新工作流。中心无匹配时仍下发裸意图，默认 Host 再次检索无结果后返回 `No matching workflow found`，通过 SSE `error` 结束本次执行并记录失败，而不是成功 `complete`。需要新流程时，先调用 `POST /api/v1/orchestrate/intent`，该接口生成并保存 PSOP；成功后读取响应 `data.id`，再调用 `GET /api/v1/orchestrate/execute/{psop_id}`。不要在收到无匹配错误后无条件重试执行接口。
+    接收任务描述，检索已有 PSOP，并把选中的 ID 与快照下发给 Host Agent 执行。此接口不会自动生成或保存新工作流。中心检索不到可用 PSOP 时，既不生成新流程，也不向 Host 下发裸意图；中心通过 SSE `error` 返回 `No matching workflow found` 并记录失败，而不是成功 `complete`。只有内部 `/dispatch` 兼容入口会把原始意图直接透传给 Host。需要新流程时，先调用 `POST /api/v1/orchestrate/intent`，该接口生成并保存 PSOP；成功后读取响应 `data.id`，再调用 `GET /api/v1/orchestrate/execute/{psop_id}`。不要在收到无匹配错误后无条件重试执行接口。
 
 - 接口约束
 
-  - 限流标识：`ext_execute_auto`，速率由 `FLOW_CTL_START_PROCESS_STREAM` 配置决定。
-  - 单实例上该接口最大并发数由 `server.conf` 中 `FLOW_CTL_START_PROCESS_STREAM` 配置决定。
+  - 限流标识：`ext_execute_auto`，速率由 `flowcontrol.ratelimit.start_process_stream` 决定。
+  - 单实例并发信号量当前复用同一 `flowcontrol.ratelimit.start_process_stream` 键（代码默认 50）。
   - 响应为 SSE 流式连接，请确保客户端支持 `text/event-stream` 类型的长连接。
 
 - 调用方法
@@ -608,6 +666,18 @@ if not terminal:
     |----------|----------|--------|------|--------|----------------------------------------|
     | task     | 是       | string | 1–10000 字符 | - | 用于检索已有工作流的任务描述，不触发生成 |
     | name     | 否       | string | 最多 256 字符 | - | 已弃用，仅兼容接收，忽略且无效果；新流程名称在意图编排接口设置 |
+    | scope | 否 | string | 最多 512 字符 | - | 角色解析范围 `tenant/site/business_object` |
+    | authorized_instances | 否 | array[string] | 服务端授权实例子集 | - | 只能收窄服务端授权集；空数组表示无授权 |
+    | task_overrides | 否 | object | `task_id → instance_id` | - | 角色任务手动改选 |
+    | group_overrides | 否 | object | `binding_group → instance_id` | - | 绑定组手动改选 |
+    | tie_break | 否 | string | `error` 或 `instance_id` | `error` | 同优先级候选并列时的策略 |
+    | caller_id | 否 | string | 最多 256 字符 | - | 已弃用，仅兼容接收；记录认证身份 |
+
+    查询参数（可选）：`target_agent` 覆盖默认 Host Agent 名称；`lang` 指定响应语言 `zh`/`en`。
+
+    > 集群模式（`deployment_mode=cluster`）下，首次提交还须提供 `Idempotency-Key` 请求头或非敏感 `request_key` 查询参数，否则返回 HTTP 428；已接受的订阅用 `Last-Event-ID: job_id:seq` 续订，非法游标返回 400。断开订阅不等于取消执行。见[存储与多实例部署](存储与多实例部署.md)。
+
+    > 当前实现中 `tie_break` 按字符串接收，仅 `error` 或 `instance_id` 有效；传入其他值会在解析阶段失败为 HTTP 500，而不是请求模型校验的 422。调用方须只传这两个值。
 
 - 请求示例
 
@@ -634,13 +704,15 @@ if not terminal:
     | 500    | 流建立前发生服务错误               |
     | 503    | 并发数已满，服务器繁忙             |
 
-    > 流建立前仍可能因认证、限流或依赖故障返回对应的 HTTP 错误；流已建立后的无匹配或执行错误通过 SSE `error` 推送，HTTP 200 不能视为执行成功。错误载荷为 `{"type":"error","data":{"error":"No matching workflow found"}}`（其他事件字段省略）。
+    > 流建立前仍可能因认证、限流或依赖故障返回对应的 HTTP 错误；流已建立后的无匹配或执行错误通过 SSE `error` 推送，HTTP 200 不能视为执行成功。无匹配错误载荷示例为 `{"type":"error","data":{"error":"PSOP_NOT_FOUND: No matching workflow found","code":"PSOP_NOT_FOUND"},"timestamp":1770000000.0}`（其他事件字段省略）；请以 `data.code` 判断。
 
 ---
 
 ## 5. 执行指定工作流接口
 
 > **工作流绑定**：中心加载请求指定的 PSOP，将其 ID 与独立快照下发给 Host Agent，不再按意图重新检索。`user_intent` 只提供运行上下文，不会重新选择工作流；快照捕获后的编辑只影响后续执行。Host 对无效或不一致的显式元数据报错，不降级为意图检索。指定 PSOP 不存在时，在下发前返回 HTTP 404；流已建立后的 Host 校验失败通过 SSE `error` 表达。内部 `/rest/v1/orchestrate/execute?psop_id=...` 同样遵循此规则。仅按意图执行仍是独立的选择路径。
+
+> **AgentCard 作用域**：执行只加载并校验所选 PSOP 引用的 AgentCard；注册中心中未被引用的无效卡片不会阻断该工作流。宿主卡缺失、无效或同名多卡分别返回 `HOST_AGENT_NOT_FOUND`、`HOST_AGENT_CARD_INVALID`、`HOST_AGENT_AMBIGUOUS`；角色解析中选定实例卡无效返回 `REGISTRY_CARD_INVALID`，Host 重建卡片校验失败返回 `REGISTRY_SCHEMA`，无法加载注册表返回 `REGISTRY_UNAVAILABLE`。这些拒绝发生在业务派发之前。
 
 - 典型场景
 
@@ -652,8 +724,8 @@ if not terminal:
 
 - 接口约束
 
-  - 限流标识：`ext_execute_by_id`，速率由 `FLOW_CTL_START_PROCESS_STREAM` 配置决定。
-  - 单实例上该接口最大并发数由 `server.conf` 中 `FLOW_CTL_START_PROCESS_STREAM` 配置决定。
+  - 限流标识：`ext_execute_by_id`，速率由 `flowcontrol.ratelimit.start_process_stream` 决定。
+  - 单实例并发信号量当前复用同一 `flowcontrol.ratelimit.start_process_stream` 键（代码默认 50）。
   - 响应为 SSE 流式连接。
 
 - 调用方法
@@ -670,10 +742,18 @@ if not terminal:
     |--------------|----------|--------|--------|--------|------------------------------------------------|
     | psop_id      | 是       | string | path   | -      | PSOP 工作流 ID                                  |
     | user_intent  | 否       | string | query  | -      | 运行时用户意图，用于 Agent 上下文注入，执行时传入 |
+    | target_agent | 否       | string | query  | -      | 覆盖默认 Host Agent 名称                         |
+    | lang         | 否       | string | query  | -      | 响应语言 `zh`/`en`                               |
+    | scope        | 否       | string | query  | -      | 角色解析范围 `tenant/site/business_object`       |
+    | authorized_instances | 否 | string | query | - | 逗号分隔的授权实例 ID，只能收窄服务端授权集 |
+    | task_overrides | 否 | string | query | - | JSON 对象字符串 `task_id → instance_id` |
+    | group_overrides | 否 | string | query | - | JSON 对象字符串 `binding_group → instance_id` |
+    | tie_break | 否 | string | query | `error` | 同优先级策略：`error` 或 `instance_id` |
+    | caller_id | 否 | string | query | - | 已弃用，仅兼容接收；记录认证身份 |
 
 - 请求示例
 
-    ```
+    ```http
     GET /api/v1/orchestrate/execute/a1b2c3d4-e5f6-7890-abcd-ef1234567890?user_intent=帮我查基站节能率 HTTP/1.1
     Host: your-host:5001
     ```
@@ -686,8 +766,11 @@ if not terminal:
 
     | 状态码 | 说明                  |
     |--------|-----------------------|
+    | 400    | `tie_break` 或改选参数非法 |
     | 404    | 指定 PSOP 不存在      |
     | 503    | 并发数已满，服务器繁忙 |
+
+    集群模式下，首次提交还须提供 `Idempotency-Key` 或 `request_key`（否则 428）；续订使用 `Last-Event-ID: job_id:seq`（非法游标 400）。断开订阅不等于取消执行；详见[存储与多实例部署](存储与多实例部署.md)。
 
 ---
 
@@ -703,7 +786,7 @@ if not terminal:
 
 - 接口约束
 
-  - 限流标识：`list_executions`，速率由 `FLOW_CTL_ALL_PSOPS` 配置决定。
+  - 限流标识：`list_executions`，速率由 `flowcontrol.ratelimit.all_psops` 决定。
 
 - 调用方法
 
@@ -719,7 +802,7 @@ if not terminal:
 
 - 请求示例
 
-  ```
+  ```http
   GET /api/v1/executions
   ```
 
@@ -733,10 +816,12 @@ if not terminal:
   | psop_name    | string    | 关联的 PSOP 名称               |
   | started_at   | string    | 开始时间（ISO 8601）           |
   | completed_at | string    | 完成时间（ISO 8601）           |
-  | status       | string    | 执行状态: success, failed, stopped |
+  | status       | string    | 执行状态：running、success、failed、stopped |
   | step_count   | integer   | 执行的步骤数                   |
   | error        | string    | 错误信息（如有）               |
   | error_code   | string    | 已知失败的稳定错误码，例如 `LEGACY_CREDENTIAL_REVISION_EXPIRED`；否则为 `null` |
+
+  记录分两类：中心旧流式记录包含上表字段；宿主上报记录（默认随执行上报启用）返回 `execution_id`、`psop_id`、`psop_revision`、`psop_name`、`started_at`、`last_received_at`、`completed_at`、`reported_outcome`、`status`、`step_count`、`event_coverage`、`declared_gaps`、`capture_status`、`projected_through`、`observed_through`、`last_cursor`，不含顶层 `error`/`error_code`。失败详情在 `events`/终态事件中；程序判断请读 `reported_outcome`、`status` 与 `event_coverage`。
 
 - 返回示例
 
@@ -775,7 +860,7 @@ if not terminal:
 
 - 接口约束
 
-  - 限流标识：`get_execution`，速率由 `FLOW_CTL_ONE_PSOP`（内部映射） 配置决定。
+  - 限流标识：`get_execution`，速率由 `flowcontrol.ratelimit.one_psop` 决定。
 
 - 调用方法
 
@@ -793,7 +878,7 @@ if not terminal:
 
 - 请求示例
 
-    ```
+    ```http
     GET /api/v1/executions/exec-uuid-12345678 HTTP/1.1
     Host: your-host:5001
     ```
@@ -809,9 +894,13 @@ if not terminal:
 
     **ExecutionRecord 对象结构（data 字段）**：参见 [附录 B：ExecutionRecord 数据结构](#附录-bexecutionrecord-数据结构)。
 
+    若记录来自宿主上报，`data` 使用宿主投影结构（见第 9 节与附录 B）：包含 `reported_outcome`、`event_coverage`、`step_history`、`execution_history`、`final_psop`、`events`、`events_truncated`、`projection_anomaly` 等，不含顶层 `error`/`error_code`。
+
 - 响应示例
 
-    ```json
+    以下示例用 `...` 省略嵌套内容。
+
+    ```text
     {
         "code": 200,
         "message": "success",
@@ -836,7 +925,7 @@ if not terminal:
 
     | 状态码 | 说明                      |
     |--------|---------------------------|
-| 404    | 指定执行记录不存在         |
+    | 404    | 指定执行记录不存在         |
 
 ---
 
@@ -846,15 +935,16 @@ if not terminal:
 
 ### 启动沙箱
 
-- 方法 / URI：`POST /orchestrate/sandbox/{workflow_id}/run`
+- 方法 / URI：`POST /rest/v1/orchestrate/sandbox/{workflow_id}/run`
 - 请求体字段：
-  - `scenario`：`success`、`error`、`delay` 或 `negotiation`
+  - `scenario`：`success`（默认）、`error`、`delay` 或 `negotiation`
   - `runtime_intent`：可选文本，最大 10,000 字符
   - `templates`：可选 Stub 模板数组，最多 200 条
   - `psop`：可选当前编辑器 PSOP 快照；存在时先校验并优先于按 `workflow_id` 加载
-  - `lang`：`zh` 或 `en`，控制后端报告文案
+  - `lang`：`zh`（默认）或 `en`，控制后端报告文案
+- 可选请求头 `Idempotency-Key` 用于同键提交的去重
 - 响应：`202`，返回 `data.verification_id` 和 `data.status: queued`
-- 错误码：`400` 快照或模板非法，`404` 工作流不存在，`429` 限流，`500` 服务错误
+- 错误码：`400` 快照或模板非法，`404` 工作流不存在，`422` 角色工作流（`ROLE_SANDBOX_NOT_SUPPORTED`）或卡片非法，`429` 限流，`500` 服务错误
 
 ### 查询、详情与删除
 
@@ -878,6 +968,39 @@ if not terminal:
 
 ---
 
+## 9. 宿主独立上报与回放
+
+[接口清单](ENDPOINTS.md) · [接入、采集与重放策略](../design/psop-execution-reporting.md)
+
+`GET /api/v1/orchestrate/psop/{psop_id}` 可传查询参数 `revision` 获取历史定义。当前定义可用但快照尚不可用时，`revision` 可为 null。支持上报的账号或自定义身份可收到 `execution_reporting_source`。SDK 依据两项决定能否自动上报。宿主选择并执行工作流，中心按 `execution_id` 持久化本次运行。
+
+| 接口 | 使用方式 |
+|---|---|
+| `POST /api/v1/execution-events` | HTTPS REST 上报。使用现有获授权身份或独立宿主令牌。媒体类型为 `application/cloudevents+json` 或 `application/cloudevents-batch+json`，每批同一来源及执行，最多 100 条和 1 MiB，单条最多 64 KiB。 |
+| `GET /api/v1/executions/{execution_id}/events` | 外部事件分页。使用公开 API 读取权限。 |
+| `GET /rest/v1/orchestrate/executions/{execution_id}/events` | 内部会话读取相同分页数据。 |
+| `GET /rest/v1/orchestrate/executions/{execution_id}/stream` | 内部只读 SSE。用 `after_cursor` 或 `Last-Event-ID` 续订，后者优先。接收窗口关闭且读到尾部后可收到 `stream_end` 或 HTTP 204。 |
+
+成功写入返回 HTTP 200，直接读取 `accepted`、`duplicates`、`contiguous_through`、`observed_through`、`missing_ranges`、`missing_ranges_truncated`。重复发送保留相同事件 ID 和内容。401/403 需核对身份和授权，409 需按冲突类型处理，410 结束该执行的重试，413/415/422 检查大小、格式和引用，429/503 退避后重试。
+
+首次写入序号 1 的事件后，响应体示例如下。
+
+```json
+{
+  "execution_id": "01b0f4d1-2323-4818-882b-39628f86a13a",
+  "accepted": 1,
+  "duplicates": 0,
+  "contiguous_through": "1",
+  "observed_through": "1",
+  "missing_ranges": [],
+  "missing_ranges_truncated": false
+}
+```
+
+分页默认 `after_cursor=0`、`limit=100`（1–500）、`view=raw`。`view=timeline` 返回投影，`through_cursor` 可限制上界。读取顶层 `events` 和 `next_cursor`。按提交游标推进，不能把宿主 `seq` 当作中心游标。找不到执行时返回 404。`GET /api/v1/executions` 和详情合并宿主记录，运行中 `completed_at` 可为 null。请同时检查业务结果和 `event_coverage`（`collecting`、`gapped`、`complete`、`expired_incomplete`），终态先到时可能还有缺口。
+
+---
+
 ## 附录
 
 ### 附录 A：PSOP 数据结构
@@ -892,17 +1015,21 @@ if not terminal:
 | related_preflow | string \| null   | 关联的 PreFlow ID（由 SOP 编排生成时填充）                     |
 | user_intent     | string \| null   | 生成该工作流的原始用户意图                                    |
 | tags            | array[string]    | 标签列表，用于分类和检索                                      |
+| workflow_host   | string \| null   | 声明执行该工作流的已注册 Host 名称；缺少时由 SelfLoop 任务名推导 |
+| source          | string \| null   | 创建方式：`graph_editor`、`ai_intent`、`solution_package` 或 `template` |
+| creator         | string \| null   | 创建者用户名，或系统/SPG 导入的 `系统`                          |
+| catalog_version | string \| null   | 角色工作流所属的已批准角色目录发布版本；含角色任务时必填          |
 
 **Step 结构：**
 
 | 字段名      | 类型                   | 描述                                                              |
 |-------------|------------------------|-------------------------------------------------------------------|
 | name        | string                 | 步骤标识（如 `"step1"`）                                          |
-| type        | string                 | 步骤成功条件：`"AllSuccess"`（全部子任务成功）或 `"AnySuccess"`（任一子任务成功） |
+| type        | string                 | 步骤成功条件：`"AllSuccess"`（全部子任务成功）、`"AnySuccess"`（任一子任务成功）或 `"SelfLoop"`（由执行宿主本地 `onSelfTask` 处理，不向自身发送 A2A-T 消息） |
 | subtasks    | array[Task]            | 子任务列表，子任务间无依赖，可并行执行                            |
 | next        | array[JumpCondition] \| null | 跳转条件列表，指向下一步骤；空值表示无条件顺序执行              |
-| layer       | integer                | 编排层级：0 = 执行层（叶子 Agent），1+ = 聚合层                  |
-| context_from | array[string] \| null  | 上下文来源步骤列表，`["*"]` 表示包含所有直接前驱（有边流入本节点的步骤）的输出；为 null 且 layer > 0 时自动从图拓扑推导 |
+| layer       | integer                | 编排层级：0 = 执行层（叶子 Agent），1+ = 聚合层（>1 按 1 处理）  |
+| context_from | array[string] \| null  | 上下文来源步骤列表。`["*"]` 表示包含 DAG 中全部上游祖先（直接与间接）的输出；为 null 且 layer > 0 时只自动取直接前驱 |
 
 **Task 结构：**
 
@@ -913,6 +1040,11 @@ if not terminal:
 | agent       | string | 执行该任务的 Agent 名称            |
 | skill       | string | 执行该任务所需的技能名称           |
 | status      | string | 任务状态：`"pending"` / `"running"` / `"success"` / `"failed"` |
+| binding     | string | 绑定方式：`"instance"`（默认）或 `"role"`                     |
+| role_version | string \| null | 角色版本；`binding="role"` 时必填                         |
+| binding_group | string \| null | 角色任务可选绑定组；同组任务必须使用相同角色与版本        |
+
+角色工作流要求 PSOP 提供 `catalog_version`，任务 ID 唯一，且 `SelfLoop` 步骤不支持角色绑定。`workflow_host` 优先于唯一 `SelfLoop` 任务声明的宿主；两者都未提供时由调用方指定目标。
 
 **JumpCondition 结构：**
 
@@ -933,17 +1065,30 @@ if not terminal:
 | started_at        | string (ISO8601) | 执行开始时间                                              |
 | completed_at      | string \| null   | 执行完成时间（失败时仍会记录）                            |
 | status            | string           | 执行状态：`"running"` / `"success"` / `"failed"` / `"stopped"` |
-    | execution_history | array[object]    | 步骤级执行历史，每项包含 `step`（步骤名）、`task`（任务描述）、`status`（"success" / "failed"）、`output`（执行输出） |
+| execution_history | array[object]    | 执行摘要，不是完整回放。旧流式记录按步骤给出 `step`、`tasks`（`task_response` 记录）、`status`（`success` / `failed`）及可选 `error`/`error_code`；宿主上报记录按任务尝试给出 `task_ref`、`task_id`、`attempt`、`outcome` 等，另含 `step_history`。失败步骤在并行兄弟完成期间保留 |
 | final_psop        | object \| null   | 执行完成时带任务状态的最终 PSOP 快照                       |
-| events            | array[object]    | Agent 交互事件记录（`agent_request` / `agent_response` 事件） |
+| events            | array[object]    | 执行事件，含步骤、`task_request` / `task_response` 和可选的 Agent 交互 |
 | error             | string \| null   | 执行失败时的错误信息                                      |
 | error_code        | string \| null   | 已知失败的稳定、可供程序判断的错误码，例如 `LEGACY_CREDENTIAL_REVISION_EXPIRED`；失败无错误码或记录早于该字段时为 `null`。请依据此字段而非 `error` 文本判断 |
+| catalog_version   | string \| null   | 角色工作流解析使用的已批准角色目录发布版本                    |
+| config_version    | string \| null   | 角色解析使用的实例注册表版本                                |
+| policy_version    | string \| null   | 角色解析应用的绑定策略版本                                  |
+| execution_scope   | string \| null   | 角色执行范围 `tenant/site/business_object`                  |
+| bindings          | array[object] \| null | 冻结的角色到实例绑定                                   |
+| card_fingerprints | array[string] \| null | 冻结的 AgentCard 快照指纹                              |
+| resolution_snapshot | object \| null | 不可变解析信封，独立于最终任务状态与事件保留               |
+| template_fingerprint | string \| null | 模板指纹                                                |
+| snapshot_fingerprint | string \| null | 执行快照整体指纹                                        |
+| confirm_fingerprint | string \| null | 预览确认摘要；无确认摘要的旧条目为 `null`                 |
+| overrides_applied | object \| null   | 手动改选追踪（`task_overrides`、`group_overrides`、`tie_break`） |
+
+中心旧流式记录使用上表字段。宿主上报记录使用另一组字段：`reported_outcome`、`event_coverage`（`collecting`/`gapped`/`complete`/`expired_incomplete`）、`declared_gaps`、`capture_status`、`psop_revision`、`projected_through`、`observed_through`、`last_cursor`、`last_received_at`、`step_history`、`projection_anomaly` 等，**不含顶层 `error`/`error_code`**；失败详情保存在终态事件与 `events` 中。`events` 与时间线仅保留有界尾部（默认 1000），可能缺少终态前的事件；完整字段与分页规则见第 9 节。
 
 ---
 
 ### 典型调用流程
 
-```
+```text
 POST /api/v1/orchestrate/search  →  调用方检查 TopN 结果
                  │
          ┌───────┴─────────────────┐
@@ -972,7 +1117,19 @@ GET /api/v1/executions/{execution_id}  →  查询执行详情
 | --- | --- | --- |
 | GET | `/solution-packages` | 列出已保存方案包 |
 | GET / DELETE | `/solution-packages/{pdf_filename}` | 获取/删除指定方案包，不存在返回 404 |
+| POST | `/generate-psop` | 统一生成入口：PDF 使用 multipart `source=spg_pdf`；意图/PreFlow 使用 JSON；见第 1、2 节 |
 | PUT / DELETE | `/agent-cards/{organization}/{name}` | 管理员注册中心代理；PUT 卡片名称/组织必须匹配路径 |
 | GET | `/dispatch` | 必填 intent、agent_name，可选 lang；返回单个已注册 Agent 的 SSE |
+| GET | `/role-catalog` | 可选精确 `catalog_version`；返回已配置发布的已批准角色/技能显示投影 |
+| POST | `/role-execution/preview` | 角色执行只读预览；请求、响应与错误码见 [REQ74 角色执行契约](REQ74角色执行预览与执行接口契约.md) |
+| POST | `/role-execution/execute` | 携带确认摘要执行角色工作流（SSE）；见 [REQ74 角色执行契约](REQ74角色执行预览与执行接口契约.md) |
+| POST | `/generate-from-intent` | `user_intent`、可选 `workflow_name`、`binding`（默认 `instance`）和仅角色模式可用的 `catalog_version` |
+| POST | `/generate-from-preflow` | `preflow`、相同生成选项；`agent_cards` 可选，实例模式省略时从注册中心读取卡片 |
+| GET | `/auth/plugins` | 读取当前账号的 `disabled_plugins` 与 `stored` |
+| PUT | `/auth/plugins` | 提交 `{"disabled_plugins":["execution-center"]}`；返回保存后的值与 `stored: true` |
+| POST | `/auth/change-password` | 修改当前账号密码；被要求强制改密的账号需先完成 |
+| GET / POST | `/registry/{resource}` | 注册中心白名单代理：GET 读取卡片、公钥、管理列表、审核轨迹、操作日志与健康信息；POST 仅允许语义查询与卡片发布 |
 
 名称中的空格等必须逐路径段 URL 编码；不存在删除全部方案包的 `DELETE /solution-packages`。沙箱接口见第 8 节。
+
+`disabled_plugins` 每项需匹配 `^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`，最多 256 项且不可重复；配置按账号保存，空列表表示显式启用全部插件，只影响 Portal 界面展示，不改变后端能力。`/registry/{resource}` 仅转发 `agent-cards`、`agent-cards/{organization}/{name}`、`keys`、`agent-cards/manage`、`agent-cards/{organization}/{name}/review-status`、`operation-logs`、`agents/health`、`agents/health/history`、`agents/health/stream`、`agent-cards/semantic-query` 与 `agent-cards/{organization}/{name}/publish`；未列出的资源返回 404，管理类操作要求管理员（403）。POST 必须是同站 JSON（跨站请求返回 403，非 JSON 返回 415）；上游不可用或返回非 JSON/非事件流时返回 502。

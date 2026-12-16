@@ -1,5 +1,7 @@
 # PSOP 意图检索
 
+> English version: [English](../en/PSOP%20Retrieval.md)
+
 编排中心把用户意图解析为 PSOP 工作流（AIOps 场景），执行需要时还会返回前 N 个候选。
 检索有两种模式，由 `etc/conf/server.conf` 中的 `retrieval.vector.enabled` 选择。
 
@@ -87,7 +89,7 @@ PSOP 目录是唯一的真相源。embedding 索引只是缓存，可以随时�
 
 ## 实测成本
 
-在内置 22 个 PSOP 的目录上，使用 `etc/config/models.yaml` 的对话模型测得：
+在含 22 个 PSOP 的测试目录上（该次实测的目录规模，当前默认库为 19 套 SPG 默认 PSOP），使用 `etc/config/models.yaml` 的对话模型测得：
 
 | 配置 | 提示词 | 耗时 |
 |---|---|---|
