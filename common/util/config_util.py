@@ -48,6 +48,7 @@ def apply_env_overrides(config: dict) -> None:
         "ORCH_VERIFY_CLIENT": "verify_client", "ORCH_CLIENT_VERIFY_SERVER": "client_verify_server",
         "ORCH_FORWARDED_ALLOW_IPS": "forwarded_allow_ips", "ORCH_PUBLIC_SCHEME": "public_scheme",
         "ORCH_ACCESS_PASSWORD": "access_password", "ORCH_EXTERNAL_AUTH_MODE": "external.auth.mode",
+        "ORCH_LOGIN_RATE_LIMIT": "flowcontrol.ratelimit.login",
         "ORCH_ACCESS_TOKEN_TTL": "access_token_ttl",
         "ORCH_EXTERNAL_AUTH_TOKEN_ENV": "external.auth.token_env",
         "ORCH_SSL_CERTFILE": "ssl_certfile", "ORCH_SSL_KEYFILE": "ssl_keyfile",

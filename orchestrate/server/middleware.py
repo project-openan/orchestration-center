@@ -201,6 +201,8 @@ class LoginRateLimiter:
     def __init__(self, config):
         try:
             rate_value = int(config.get(FLOW_CTL_LOGIN, self._DEFAULT_PER_MINUTE))
+            if rate_value <= 0:
+                raise ValueError("Login limit must be positive")
         except (ValueError, TypeError):
             logger.error(f"Config key '{FLOW_CTL_LOGIN}' has invalid value, using default {self._DEFAULT_PER_MINUTE}")
             rate_value = self._DEFAULT_PER_MINUTE

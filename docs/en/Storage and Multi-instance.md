@@ -3,6 +3,10 @@
 The selected `persistence_mode=file|postgresql|mysql` now covers PreFlows, solution-package records/links, sandbox reports/templates and durable run documents/events, in addition to PSOPs and execution history. Built-in templates remain read-only resources. Original PDFs remain temporary parsing inputs.
 SQL account sessions are shared opaque tokens: only their digests persist. Password changes and account deletion fence in-flight logins and invalidate existing sessions across replicas. File-mode authentication remains single-process.
 
+## FIT login limits
+
+The default is five logins per IP per minute. In isolated FIT environments only, set `ORCH_LOGIN_RATE_LIMIT=1000` and restart the center to override `flowcontrol.ratelimit.login`. Invalid or non-positive values fall back to five. Keep this test override out of production.
+
 ## Migration and deployment
 
 Back up and stop file-mode writers before migration. From the repository root:
