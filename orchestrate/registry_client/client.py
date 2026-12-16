@@ -74,6 +74,12 @@ class AgentRegistryClient:
             await self._client.aclose()
             self._client = None
 
+    async def open_response(self, method: str, path: str, **kwargs) -> httpx.Response:
+        """Open a registry response for streaming. The caller closes it after consumption."""
+        client = await self._get_client()
+        request = client.build_request(method, self.base_url.rstrip("/") + path, **kwargs)
+        return await client.send(request, stream=True, follow_redirects=False)
+
     async def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
         url = f"{self.base_url}{path}"
         kwargs.setdefault('timeout', self.timeout)

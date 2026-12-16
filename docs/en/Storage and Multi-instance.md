@@ -44,3 +44,8 @@ File transactions use a commit journal and a shared read/write gate; platform po
 ## Verification
 
 Use `tests/test_document_storage.py`, `tests/test_shared_auth_sql.py`, `tests/test_durable_execution.py` and `tests/test_sandbox_api.py`. Existing real-vendor integration jobs include the new storage tests. Real databases are opt-in via `ORCH_MYSQL_TEST_*` / `ORCH_POSTGRESQL_TEST_*` and use disposable generated schemas. Production load-balancing, Cookie/TLS/forwarded-header policy, SSE buffering and timeouts still need deployment acceptance.
+
+## Portal integration
+
+- Authenticated sessions read `data.disabled_plugins` and `data.stored` with `GET /rest/v1/orchestrate/auth/plugins`. Send `{"disabled_plugins":["execution-center"]}` using `PUT` at the same path. An empty list explicitly enables all plugins. Preferences are per account and affect presentation only. Persist the data directory for file deployments.
+- Upgrade the center before the Portal. Registry UI sessions use `/rest/v1/orchestrate/registry/` for allowed lookup and management operations. The center uses `AGENT_REGISTRY_URL` with its server-side `REGISTRY_ACCESS_TOKEN` or client certificate. Management, publishing, review, logs and health monitoring require administrators and cannot exceed the service account's registry grants.
