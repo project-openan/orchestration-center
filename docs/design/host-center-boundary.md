@@ -29,7 +29,7 @@ SPDX-License-Identifier: Apache-2.0
 | `project-openan/workflow-engine-sdk-python` | `0.1.1` | — |
 | `project-openan/workflow-engine-sdk-java` | `workflow-engine` 模块 `LoadPsop` | — |
 
-该基线与依赖版本只用于定位本文引用的符号；当前依赖要求以 `pyproject.toml` 和 `requirements.txt` 为准（2026-12：`workflow-exec-engine>=0.1.3,<0.2` 候选、`a2a-t-sdk>=1.2.0,<2`）。本文为待评审的目标边界，不代表当前全部已实现。
+该基线与依赖版本只用于定位本文引用的符号；当前依赖要求以 `pyproject.toml` 和 `requirements.txt` 为准（2026-12：`workflow-exec-engine==1.0.0`、`a2a-t-sdk>=1.2.0,<2`）。本文为待评审的目标边界，不代表当前全部已实现。
 
 **触发背景:** orchestration-center issue #208（江苏移动现场）。工作流“执行成功”但执行中心无历史、无结果。客户附上的那条记录，是编排中心把 PSOP 派发给了域智能体而不是宿主；同一时段由中心派发给宿主的执行是正常的——两类记录混在同一个列表里，暴露的正是“谁来决定执行者”这条边界不清。
 
