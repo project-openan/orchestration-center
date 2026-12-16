@@ -156,7 +156,7 @@ HTTP/HTTPS 采用相同的账号认证；`verify_client=true` 额外要求 TLS �
 
     | 参数名称 | 是否必选 | 类型   | 值域            | 默认值 | 描述                        |
     |----------|----------|--------|-----------------|--------|-----------------------------|
-    | file     | 否       | file   | PDF/TXT/MD 文件  | -      | 待解析的解决方案包文件       |
+    | file     | 是       | file   | PDF/TXT/MD 文件  | -      | 待解析的解决方案包文件       |
     | name     | 否       | string | -               | -      | 可选的工作流名称            |
     | binding | 否 | string | `instance` 或 `role` | `instance` | 生成模式 |
     | catalog_version | 否 | string | 精确发布版本 | - | 仅 `binding=role` 时有效 |
@@ -170,7 +170,7 @@ HTTP/HTTPS 采用相同的账号认证；`verify_client=true` 额外要求 TLS �
     | binding | 否 | string | `instance` 或 `role` | `instance` | 生成模式 |
     | catalog_version | 否 | string | 精确发布版本 | - | 仅 `binding=role` 时有效 |
 
-    > **优先级**：若同时提供文件与 JSON 请求体，文件优先。
+    > 按 `Content-Type` 选择一种模式。表单必须上传 `file`，不能用表单字段 `sop_content` 代替。JSON 请求必须提供 `sop_content`。
 
 - 请求示例
 
@@ -180,6 +180,7 @@ HTTP/HTTPS 采用相同的账号认证；`verify_client=true` 额外要求 TLS �
     POST /api/v1/orchestrate/sop HTTP/1.1
     Host: your-host:5001
     Content-Type: multipart/form-data; boundary=----WebKitFormBoundary
+    Authorization: Bearer <account-token>
 
     ------WebKitFormBoundary
     Content-Disposition: form-data; name="file"; filename="solution.pdf"
@@ -244,7 +245,7 @@ HTTP/HTTPS 采用相同的账号认证；`verify_client=true` 额外要求 TLS �
 
     | 状态码 | 说明                               |
     |--------|------------------------------------|
-    | 400    | 文件名不合法、PDF 格式无效、SOP 内容为空、解析章节失败 |
+    | 400    | 表单缺少 `file`、文件名不合法、PDF 格式无效、SOP 内容为空、解析章节失败 |
     | 413    | 文件超过 100 MB                     |
     | 422    | 生成选项无效、`sop_content` 缺失或类型错误、字段超过长度限制 |
     | 500    | PDF 解析发生内部错误                 |
@@ -999,6 +1000,19 @@ if not terminal:
 
 分页默认 `after_cursor=0`、`limit=100`（1–500）、`view=raw`。`view=timeline` 返回投影，`through_cursor` 可限制上界。读取顶层 `events` 和 `next_cursor`。按提交游标推进，不能把宿主 `seq` 当作中心游标。找不到执行时返回 404。`GET /api/v1/executions` 和详情合并宿主记录，运行中 `completed_at` 可为 null。请同时检查业务结果和 `event_coverage`（`collecting`、`gapped`、`complete`、`expired_incomplete`），终态先到时可能还有缺口。
 
+**分页回放宿主时间线**
+
+从执行详情读取 `last_cursor`，本轮固定用它作为 `through_cursor`。中心先按 `limit` 读取原始事件，再过滤没有时间线投影的事件。因此，**空页也可能推进游标**。
+
+例如，`last_cursor` 为 `"3"`，第一条原始事件是 `dev.openan.workflow.execution.started.v1`。请求 `GET /api/v1/executions/{execution_id}/events?view=timeline&after_cursor=0&through_cursor=3&limit=1` 得到以下响应。
+
+```json
+{"events": [], "next_cursor": "1"}
+```
+
+下一页请求 `GET /api/v1/executions/{execution_id}/events?view=timeline&after_cursor=1&through_cursor=3&limit=1`。
+每页用 `next_cursor` 更新 `after_cursor`。按整数比较游标，到达固定上界即结束。若到达上界前游标未前进或超过上界，停止并报告分页异常，避免循环。
+
 ---
 
 ## 附录
@@ -1065,7 +1079,7 @@ if not terminal:
 | started_at        | string (ISO8601) | 执行开始时间                                              |
 | completed_at      | string \| null   | 执行完成时间（失败时仍会记录）                            |
 | status            | string           | 执行状态：`"running"` / `"success"` / `"failed"` / `"stopped"` |
-| execution_history | array[object]    | 执行摘要，不是完整回放。旧流式记录按步骤给出 `step`、`tasks`（`task_response` 记录）、`status`（`success` / `failed`）及可选 `error`/`error_code`；宿主上报记录按任务尝试给出 `task_ref`、`task_id`、`attempt`、`outcome` 等，另含 `step_history`。失败步骤在并行兄弟完成期间保留 |
+| execution_history | array[object]    | 执行摘要，不是完整回放。旧流式记录按步骤给出 `step`、`tasks`（`task_response` 记录）、`status`（`success` / `failed`）及可选 `error`/`error_code`；宿主上报记录按 `task_id` 聚合，每个任务一项，步骤另见 `step_history`。失败步骤在并行兄弟完成期间保留 |
 | final_psop        | object \| null   | 执行完成时带任务状态的最终 PSOP 快照                       |
 | events            | array[object]    | 执行事件，含步骤、`task_request` / `task_response` 和可选的 Agent 交互 |
 | error             | string \| null   | 执行失败时的错误信息                                      |
@@ -1082,7 +1096,31 @@ if not terminal:
 | confirm_fingerprint | string \| null | 预览确认摘要；无确认摘要的旧条目为 `null`                 |
 | overrides_applied | object \| null   | 手动改选追踪（`task_overrides`、`group_overrides`、`tie_break`） |
 
-中心旧流式记录使用上表字段。宿主上报记录使用另一组字段：`reported_outcome`、`event_coverage`（`collecting`/`gapped`/`complete`/`expired_incomplete`）、`declared_gaps`、`capture_status`、`psop_revision`、`projected_through`、`observed_through`、`last_cursor`、`last_received_at`、`step_history`、`projection_anomaly` 等，**不含顶层 `error`/`error_code`**；失败详情保存在终态事件与 `events` 中。`events` 与时间线仅保留有界尾部（默认 1000），可能缺少终态前的事件；完整字段与分页规则见第 9 节。
+中心旧流式记录使用上表字段。宿主上报记录使用另一组字段：`reported_outcome`、`event_coverage`（`collecting`/`gapped`/`complete`/`expired_incomplete`）、`declared_gaps`、`capture_status`、`psop_revision`、`projected_through`、`observed_through`、`last_cursor`、`last_received_at`、`step_history`、`projection_anomaly` 等，**不含顶层 `error`/`error_code`**；失败详情保存在终态事件与 `events` 中。
+
+宿主详情的 `events` 只投影按 `seq` 排序后最后 1000 条原始事件。若 `events_truncated=true`，按第 9 节分页读取更早的事件。
+
+**宿主任务重试示例**
+
+任务项的外层字段来自 `attempt` 最大的一次尝试。运行中可能尚无 `outcome`。`attempts` 以尝试编号的十进制字符串为键，包含已投影的所有尝试。以下详情片段中，同一任务第一次失败，第二次成功。
+
+```json
+{
+  "execution_history": [
+    {
+      "task_id": "38735a8e-b63d-4cb2-a59a-4f7685c06ec9",
+      "step_ref": "s0",
+      "task_ref": "s0/t0",
+      "attempt": 2,
+      "outcome": "succeeded",
+      "attempts": {
+        "1": {"task_id": "38735a8e-b63d-4cb2-a59a-4f7685c06ec9", "step_ref": "s0", "task_ref": "s0/t0", "attempt": 1, "outcome": "failed"},
+        "2": {"task_id": "38735a8e-b63d-4cb2-a59a-4f7685c06ec9", "step_ref": "s0", "task_ref": "s0/t0", "attempt": 2, "outcome": "succeeded"}
+      }
+    }
+  ]
+}
+```
 
 ---
 
