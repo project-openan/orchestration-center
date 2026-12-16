@@ -68,7 +68,9 @@ from host_agent.execution import (
     HostExecutionTracker,
     host_event_state,
     host_final_state,
+    normalize_host_event,
 )
+from host_agent.i18n import event_summary
 from host_agent.role_dispatch import (
     RoleDispatchEngineClient,
     ValidatingAuthProvider,
@@ -370,6 +372,7 @@ class HostAgentExecutor(AgentExecutor):
                 **report_options,
             ):
                 event_count += 1
+                event = normalize_host_event(event)
                 if event.get("type") in {"complete", "error"}:
                     terminal_event = event
                 await event_queue.enqueue_event(
@@ -533,54 +536,11 @@ class HostAgentExecutor(AgentExecutor):
                 state=host_event_state(event_type),
                 message=Message(
                     role=2,
-                    parts=[Part(text=self._event_summary(event_type, data, lang))],
+                    parts=[Part(text=event_summary(event_type, data, lang))],
                 ),
             ),
             metadata=metadata,
         )
-
-    def _event_summary(self, event_type: str, data: dict, lang: str) -> str:
-        zh = lang == "zh"
-        summaries = {
-            "start": (
-                f"工作流开始: {data.get('workflow', '')}"
-                if zh else
-                f"Workflow started: {data.get('workflow', '')}"
-            ),
-            "step_start": (
-                f"步骤开始: {data.get('step', '')}" if zh else f"Step started: {data.get('step', '')}"
-            ),
-            "agent_request": f"-> {data.get('agent', '')}",
-            "agent_response": f"<- {data.get('agent', '')}",
-            "route_decision": (
-                f"路由: {data.get('step', '')} -> {data.get('next', '')}"
-                if zh else
-                f"Route: {data.get('step', '')} -> {data.get('next', '')}"
-            ),
-            "step_complete": (
-                f"步骤完成: {data.get('step', '')}" if zh else f"Step completed: {data.get('step', '')}"
-            ),
-            "task_status_changed": (
-                f"状态: {data.get('status', '')}" if zh else f"Status: {data.get('status', '')}"
-            ),
-            "negotiation_request": (
-                f"协商请求: {data.get('agent', '')}" if zh else f"Negotiation request: {data.get('agent', '')}"
-            ),
-            "negotiation_resolved": (
-                f"协商解决: {data.get('agent', '')}" if zh else f"Negotiation resolved: {data.get('agent', '')}"
-            ),
-            "negotiation_failed": (
-                f"协商失败: {data.get('agent', '')}" if zh else f"Negotiation failed: {data.get('agent', '')}"
-            ),
-            "authorization_request": (
-                f"授权请求: {data.get('agent', '')}" if zh else f"Authorization request: {data.get('agent', '')}"
-            ),
-            "notification": f"通知: {data.get('agent', '')}" if zh else f"Notification: {data.get('agent', '')}",
-            "complete": "工作流执行完成" if zh else "Workflow execution complete",
-            "error": f"错误: {data.get('error', '')}" if zh else f"Error: {data.get('error', '')}",
-            "close": "流已结束" if zh else "Stream closed",
-        }
-        return summaries.get(event_type, event_type)
 
     def _error_task(
         self,
@@ -588,7 +548,6 @@ class HostAgentExecutor(AgentExecutor):
         error_msg: str,
         lang: str,
     ) -> TaskStatusUpdateEvent:
-        prefix = "错误" if lang == "zh" else "Error"
         data = {"error": error_msg}
         code = error_msg.split(":", 1)[0]
         if code in {"INSTANCE_SNAPSHOT_MISMATCH", "ROLE_EXECUTION_NOT_ENABLED"}:
@@ -598,7 +557,7 @@ class HostAgentExecutor(AgentExecutor):
             context_id=context.context_id,
             status=TaskStatus(
                 state=TaskState.TASK_STATE_FAILED,
-                message=Message(role=2, parts=[Part(text=f"{prefix}: {error_msg}")]),
+                message=Message(role=2, parts=[Part(text=event_summary("error", data, lang))]),
             ),
             metadata={"__sdk_event__": json.dumps(
                 {"type": "error", "data": data},

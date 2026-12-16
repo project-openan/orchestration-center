@@ -67,9 +67,9 @@ describe('execution role evidence', () => {
         ];
         const html = renderToString(<ExecutionTimeline workflow={workflow} events={events} />);
         expect(html).toContain('CARD_DRIFT');
-        expect(html.replaceAll('<!-- -->', '')).not.toContain('(1 失败)');
+        expect(html.replaceAll('<!-- -->', '')).not.toContain('execution.timeline.failedSteps');
         const mapped = renderToString(<ExecutionTimeline workflow={workflow}
             events={[...events.slice(0, -1), { ...events.at(-1), data: failure }]} />);
-        expect(mapped.replaceAll('<!-- -->', '')).toContain('(1 失败)');
+        expect(mapped.replaceAll('<!-- -->', '')).toContain('execution.timeline.failedSteps');
     });
 });

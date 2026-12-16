@@ -12,13 +12,6 @@ export function observationOutcome(outcome, defaultStatus = 'running') {
     }[outcome] ?? defaultStatus;
 }
 
-export function timelineStatusText(status) {
-    return {
-        running: '执行中', completed: '已完成', failed: '失败',
-        cancelled: '已取消', skipped: '已跳过',
-    }[status] ?? '等待中';
-}
-
 export function observedSteps(workflow, { stepHistory, taskHistory, projectedThrough }, events) {
     const steps = new Map();
     const progressByAttempt = new Map();

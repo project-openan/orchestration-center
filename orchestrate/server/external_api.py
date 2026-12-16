@@ -170,7 +170,13 @@ async def generate_sop(request, *, file=None, name=None, binding=None, catalog_v
                 options = GenerationOptions.model_validate(raw_body)
             except ValidationError as error:
                 raise HTTPException(status_code=422, detail="Invalid generation options") from error
-            body = SOPOrchestrateRequest.model_validate(raw_body)
+            content = raw_body.get("sop_content")
+            if isinstance(content, str) and not content.strip():
+                raise HTTPException(status_code=400, detail="SOP content is empty")
+            try:
+                body = SOPOrchestrateRequest.model_validate(raw_body)
+            except ValidationError as error:
+                raise HTTPException(status_code=422, detail="Invalid SOP request") from error
         else:
             if binding is None or (isinstance(binding, str) and not binding.strip()):
                 binding = "instance"

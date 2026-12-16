@@ -17,6 +17,7 @@
 
 from collections import OrderedDict
 import json
+from string import Formatter
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -26,11 +27,53 @@ import httpx
 from a2a.types import AgentCapabilities, AgentCard, AgentInterface, TaskState
 from workflow_engine import MessageContent, StubWorkflowEngineClient
 
+from host_agent import i18n
 from host_agent.adapters import DefaultEngineClientFactory, RegistryAgentCardProvider
 from host_agent.center_dispatch import KEY_ENV, write_center_dispatch_proof
 from host_agent.config import HostAgentConfig
 from host_agent.execution import HostExecutionTracker
 from host_agent.runtime import HostAgentExecutor
+
+
+def test_event_translations_have_matching_keys_and_parameters():
+    def placeholders(language):
+        return {
+            key: {field for _, field, _, _ in Formatter().parse(template) if field}
+            for key, template in i18n._messages(language).items()
+        }
+
+    english = placeholders("en")
+    assert english["step_failed"] == {"step"}
+    assert placeholders("zh") == english
+
+
+def test_missing_locale_falls_back_without_interrupting_the_host(monkeypatch, tmp_path):
+    locales = tmp_path / "locales"
+    locales.mkdir()
+    (locales / "en.json").write_text('{"step_failed":"Failed: {step}"}', encoding="utf-8")
+    monkeypatch.setattr(i18n, "files", lambda package: tmp_path)
+    i18n._messages.cache_clear()
+    try:
+        assert i18n.event_summary("step_failed", {"step": "s1"}, "zh") == "Failed: s1"
+        assert i18n.event_summary("custom-{event}", {}, "zh") == "custom-{event}"
+    finally:
+        i18n._messages.cache_clear()
+
+
+def test_step_failure_localizes_the_summary_only():
+    executor = _executor()
+    event = {"type": "step_failed", "data": {"step": "worker-{1}", "error": "bad output"}}
+    context = _context()
+    english = executor._event_to_task_update(event, context, "en")
+    chinese = executor._event_to_task_update(event, context, "zh")
+    regional = executor._event_to_task_update(event, context, "zh-CN")
+
+    assert english.status.message.parts[0].text == "Step failed: worker-{1}"
+    assert chinese.status.message.parts[0].text != english.status.message.parts[0].text
+    assert regional.status.message.parts[0].text == chinese.status.message.parts[0].text
+    for update in (english, chinese, regional):
+        assert update.status.state == TaskState.TASK_STATE_WORKING
+        assert json.loads(update.metadata["__sdk_event__"]) == event
 
 
 class _EventQueue:
@@ -345,6 +388,74 @@ async def test_plain_host_passes_only_referenced_worker_cards_to_the_sdk(monkeyp
     else:
         assert dispatches == [["worker"]]
         assert queue.events[-1].status.state == TaskState.TASK_STATE_COMPLETED
+
+
+async def _execute_sdk_sequence(monkeypatch, events):
+    executor = _executor()
+    queue = _EventQueue()
+
+    async def load_cards():
+        return [SimpleNamespace(name="stub-agent")]
+
+    async def load_workflow(psop_id):
+        workflow = _workflow()
+        workflow.id = psop_id
+        return workflow
+
+    async def process_intent(intent):
+        return intent
+
+    async def run_sdk(**_kwargs):
+        for event in events:
+            yield event
+
+    executor._workflow_repository.get = load_workflow
+    executor._engine_client_factory = SimpleNamespace(create=lambda _: StubWorkflowEngineClient())
+    monkeypatch.setattr(executor, "_process_intent", process_intent)
+    monkeypatch.setattr(executor, "_load_agent_cards", load_cards)
+    monkeypatch.setattr("host_agent.runtime.execute_psop", run_sdk)
+    executor._control_point_factory = lambda _context: None
+
+    await executor.execute(_context("wf-parallel"), queue)
+    sdk_updates = [(json.loads(event.metadata["__sdk_event__"]), event.status.state)
+                   for event in queue.events if "__sdk_event__" in event.metadata]
+    return sdk_updates, queue.events[-1].status.state
+
+
+@pytest.mark.asyncio
+async def test_step_failure_keeps_a2a_open_for_parallel_sibling_results(monkeypatch):
+    sdk_updates, final = await _execute_sdk_sequence(monkeypatch, [
+        {"type": "error", "data": {"step": "failed", "error_code": "workflow.step_failed"}},
+        {"type": "task_response", "data": {"step": "sibling", "status": "success"}},
+        {"type": "error", "data": {"error": "Step execution failed"}},
+    ])
+    assert [(event["type"], state) for event, state in sdk_updates] == [
+        ("step_failed", TaskState.TASK_STATE_WORKING),
+        ("task_response", TaskState.TASK_STATE_WORKING),
+        ("error", TaskState.TASK_STATE_FAILED),
+    ]
+    assert sdk_updates[1][0]["data"] == {"step": "sibling", "status": "success"}
+    assert final == TaskState.TASK_STATE_FAILED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", [None, "invalid", [], {"error": "bad", "error_code": "workflow.step_failed"}])
+async def test_error_without_a_step_remains_terminal(monkeypatch, data):
+    updates, final = await _execute_sdk_sequence(monkeypatch, [{"type": "error", "data": data}])
+    (event, state), = updates
+    assert event["type"] == "error"
+    assert event["data"] == (data if isinstance(data, dict) else {"error": "Invalid workflow error payload"})
+    assert state == final == TaskState.TASK_STATE_FAILED
+
+
+@pytest.mark.asyncio
+async def test_only_step_failures_do_not_imply_success_on_eof(monkeypatch):
+    updates, final = await _execute_sdk_sequence(monkeypatch, [
+        {"type": "error", "data": {"step": name, "error_code": "workflow.step_failed"}}
+        for name in ("city1", "city2")
+    ])
+    assert [event["type"] for event, _ in updates] == ["step_failed", "step_failed"]
+    assert final == TaskState.TASK_STATE_FAILED
 
 
 @pytest.mark.asyncio

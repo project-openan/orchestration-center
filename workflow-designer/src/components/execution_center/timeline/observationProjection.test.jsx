@@ -2,12 +2,26 @@
 // SPDX-License-Identifier: Apache-2.0
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { expect, it, vi } from 'vitest';
+import { expect, it } from 'vitest';
+import { createInstance } from 'i18next';
+import { I18nextProvider } from 'react-i18next';
+import en from '@/locales/en.json';
+import zh from '@/locales/zh.json';
 import ExecutionTimeline from './index.jsx';
+import { selectTimelineEvents } from '../a2atEvents';
 
-vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: key => key }) }));
+async function createTranslations() {
+    const i18n = createInstance();
+    await i18n.init({
+        lng: 'en', fallbackLng: false,
+        resources: { en: { translation: en }, zh: { translation: zh } },
+        interpolation: { escapeValue: false },
+    });
+    return i18n;
+}
 
 it('renders canonical latest attempt and failed step without an untruncated event log', async () => {
+    const i18n = await createTranslations();
     const workflow = {
         name: 'Diagnostic flow',
         steps: [{ name: 'Diagnostics', subtasks: [{ description: 'Identify fault', agent: 'Worker' }] }],
@@ -41,15 +55,72 @@ it('renders canonical latest attempt and failed step without an untruncated even
     globalThis.IS_REACT_ACT_ENVIRONMENT = true;
     try {
         await act(async () => root.render(
-            <ExecutionTimeline events={events} workflow={workflow} observation={observation} isRunning={false} />
+            <I18nextProvider i18n={i18n}>
+                <ExecutionTimeline events={events} workflow={workflow} observation={observation} isRunning={false} />
+            </I18nextProvider>
         ));
-        expect(container.textContent).toContain('Diagnostics失败');
-        expect(container.textContent).toContain('第 2 次');
+        expect(container.textContent).toContain('Diagnostics' + en.execution.status_failed);
+        expect(container.textContent).toContain(i18n.t('execution.timeline.attempt', { attempt: 2, count: 2 }));
         expect(container.textContent).toContain('Canonical conclusion');
-        expect(container.textContent).toContain('业务请求Canonical request');
-        expect(container.textContent).toContain('业务结果Canonical conclusion');
+        expect(container.textContent).toContain(en.execution.timeline.businessRequest + 'Canonical request');
+        expect(container.textContent).toContain(en.execution.timeline.businessResult + 'Canonical conclusion');
         expect(container.textContent).toContain('Canonical output');
         expect(container.textContent).not.toMatch(/Prior failure|Conflicting result|Beyond watermark/);
+        await act(async () => i18n.changeLanguage('zh'));
+        expect(container.textContent).toContain('Diagnostics' + zh.execution.status_failed);
+        expect(container.textContent).toContain(zh.execution.timeline.businessRequest + 'Canonical request');
+        expect(container.textContent).toContain(zh.execution.timeline.businessResult + 'Canonical conclusion');
+        expect(container.textContent).toContain(i18n.t('execution.timeline.attempt', { attempt: 2, count: 2 }));
+    } finally {
+        await act(async () => root.unmount());
+        delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    }
+});
+
+it('keeps a failed step and its completed sibling distinct before and after replay', async () => {
+    const i18n = await createTranslations();
+    const events = [
+        { type: 'start', timestamp: 0.5, data: { workflow: 'Two cities', steps: 2 } },
+        { type: 'step_start', timestamp: 1, data: { step: 'City1' } },
+        { type: 'agent_request', timestamp: 1.1, data: { agent: 'Worker1', step: 'City1' } },
+        { type: 'step_start', timestamp: 2, data: { step: 'City2' } },
+        { type: 'step_failed', timestamp: 3, data: { step: 'City2', error: 'worker unavailable' } },
+        { type: 'step_complete', timestamp: 4, data: { step: 'City1' } },
+        { type: 'error', timestamp: 5, data: { error: 'Workflow failed' } },
+    ];
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    try {
+        const render = async (frames, running) => {
+            await act(async () => root.render(
+                <I18nextProvider i18n={i18n}>
+                    <ExecutionTimeline events={frames} isRunning={running} />
+                </I18nextProvider>
+            ));
+            expect(container.textContent).toContain('Two cities');
+            expect(container.textContent).toContain('City2' + i18n.t('execution.status_failed'));
+            expect(container.textContent).toContain('worker unavailable');
+        };
+        const inProgress = events.slice(0, 5);
+        await render(inProgress, true);
+        expect(container.textContent).toContain('City1' + en.execution.running);
+        await act(async () => i18n.changeLanguage('zh-CN'));
+        expect(container.textContent).toContain('City1' + zh.execution.running);
+        expect(container.textContent).toContain('City2' + zh.execution.status_failed);
+        await render(events, false);
+        expect(container.textContent).toContain('City1' + zh.execution.completed);
+        await act(async () => i18n.changeLanguage('en'));
+        await render(selectTimelineEvents(events), false);
+        expect(container.textContent).toContain('City1' + en.execution.completed);
+        expect(container.textContent).toContain(i18n.t('execution.timeline.progress', { completed: 1, total: 2 }));
+        const bothFailed = [...inProgress,
+            { type: 'step_failed', timestamp: 4, data: { step: 'City1', error: 'first worker failed' } },
+            events.at(-1)];
+        await render(selectTimelineEvents(bothFailed), false);
+        expect(container.textContent).toContain('City1' + en.execution.status_failed);
+        expect(container.textContent).toContain('first worker failed');
+        expect(container.textContent).toContain(i18n.t('execution.timeline.failedSteps', { count: 2 }));
     } finally {
         await act(async () => root.unmount());
         delete globalThis.IS_REACT_ACT_ENVIRONMENT;
