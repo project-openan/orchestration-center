@@ -66,6 +66,8 @@ from common.util.config_util import get_conf
 from orchestrate.persistence import current_context
 from orchestrate.persistence.errors import RoleReferenceError, StorageError
 from orchestrate.server.storage_error_response import storage_http_exception
+from orchestrate.server.plugin_preferences import router as preferences_router
+from orchestrate.server.portal_registry import router as portal_registry_router
 from orchestrate.core.model.preflow import PreFlow
 from orchestrate.core.model.psop import PSOP
 from orchestrate.core.bpmn_converter import psop_to_bpmn, bpmn_content_disposition
@@ -271,6 +273,8 @@ class RetrieveIntentRequest(BaseModel):
 
 # ──── Router ────
 router = APIRouter(prefix="/rest/v1/orchestrate")
+router.include_router(preferences_router)
+router.include_router(portal_registry_router)
 
 # ---- Access authentication ----
 
