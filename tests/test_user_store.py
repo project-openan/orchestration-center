@@ -297,6 +297,35 @@ class TestDeleteUser:
                 user_store.delete_user("alice")
 
 
+class TestUpdateRole:
+    def test_updates_existing_account(self):
+        with patch.object(user_store, "create_connection", return_value=_mock_conn()), \
+             patch.object(user_store, "user_exists", return_value=True), \
+             patch.object(user_store, "execute_query", return_value=(None, None)) as mock_exec:
+            assert user_store.update_role("alice", "admin") is True
+            query = mock_exec.call_args[0][1]
+            params = mock_exec.call_args[0][2]
+            assert "UPDATE users SET role = %s" in query
+            assert params == ("admin", "alice")
+
+    def test_returns_false_when_account_missing(self):
+        with patch.object(user_store, "user_exists", return_value=False), \
+             patch.object(user_store, "create_connection") as mock_conn:
+            assert user_store.update_role("ghost", "admin") is False
+            mock_conn.assert_not_called()
+
+    def test_rejects_unknown_role(self):
+        with pytest.raises(ValueError):
+            user_store.update_role("alice", "root")
+
+    def test_raises_on_db_error(self):
+        with patch.object(user_store, "create_connection", return_value=_mock_conn()), \
+             patch.object(user_store, "user_exists", return_value=True), \
+             patch.object(user_store, "execute_query", return_value=(None, RuntimeError("boom"))):
+            with pytest.raises(StorageError):
+                user_store.update_role("alice", "admin")
+
+
 class TestHasAnyUser:
     def test_true_when_a_row_exists(self):
         with patch.object(user_store, "create_connection", return_value=_mock_conn()), \

@@ -354,9 +354,9 @@ The internal API (`/rest/v1/orchestrate/*`) supports token-based authentication 
 - **User store**: `database/utils/user_store.py` -- CRUD operations on PostgreSQL/MySQL `users` table with versioned bcrypt password hashes
 - **First boot**: an empty SQL user store requires `OC_ADMIN_INITIAL_PASSWORD` or `admin_initial_password_file`; `seed_admin_if_empty()` creates `admin` from that secret. Existing users are not reset. Change the initial password in the UI and log in again.
 - **Registration**: `POST /auth/register` endpoint available, username format validated, password complexity enforced by the backend (the UI also validates input)
-- **User management**: `GET /auth/users` (list), `DELETE /auth/users/{username}` (delete, admin protected)
+- **User management**: `GET /auth/users` (list), `POST /auth/users` (create), `PUT /auth/users/{username}/role` (change role), `POST /auth/users/{username}/reset-password` (reset password), `DELETE /auth/users/{username}` (delete); all mutations are admin-only and protect the `admin` account
 - **Auth module**: `orchestrate/server/auth.py` handles authentication and Cookie/Bearer; SQL modes store token digests in the shared database through `SqlSessionStore` (`orchestrate/server/sql_sessions.py`), while file mode uses the in-process `SessionStore`
-- **Auth endpoints**: `POST /auth/login`, `POST /auth/register`, `POST /auth/logout`, `GET /auth/check`, `GET /auth/users`, `DELETE /auth/users/{username}`
+- **Auth endpoints**: `POST /auth/login`, `POST /auth/register`, `POST /auth/logout`, `GET /auth/check`, `GET /auth/users`, `POST /auth/users`, `PUT /auth/users/{username}/role`, `POST /auth/users/{username}/reset-password`, `DELETE /auth/users/{username}`
 - **is_auth_enabled()**: Checks `persistence_mode` -- PostgreSQL/MySQL mode queries `has_any_user()`, file mode checks `access_password` config
 
 **File mode (`persistence_mode=file`)**:

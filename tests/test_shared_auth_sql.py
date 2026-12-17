@@ -207,6 +207,30 @@ def test_legacy_mutation_entries_use_shared_authority(pair):
     assert a.identity(token) is None
 
 
+def test_role_change_invalidates_sessions_and_grants_the_new_role(pair):
+    a, b, path = pair
+    add_user(path)
+    token = issue(a)
+    assert b.update_role("alice", "admin") is True
+    assert a.identity(token) is None
+    new_token = issue(a)
+    assert b.identity(new_token).role == "admin"
+    assert b.update_role("alice", "admin") is True
+    assert b.update_role("ghost", "admin") is False
+    with pytest.raises(ValueError):
+        b.update_role("alice", "root")
+
+
+def test_legacy_role_change_uses_shared_authority(pair):
+    a, b, path = pair
+    add_user(path)
+    token = issue(a)
+    with connection_scope(b.provider):
+        assert user_store.update_role("alice", "admin")
+    assert a.identity(token) is None
+    assert b.authenticate("alice", "FirstPassword9!")["role"] == "admin"
+
+
 def test_session_expiry_and_store_failure_fail_closed(pair, monkeypatch):
     a, b, path = pair
     add_user(path)

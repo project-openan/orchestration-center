@@ -23,7 +23,7 @@ import pathlib
 import time
 import uuid
 from functools import partial
-from typing import Optional, List, Any, Dict
+from typing import Optional, List, Any, Dict, Literal
 
 import anyio
 import httpx
@@ -285,6 +285,21 @@ class RegisterRequest(BaseModel):
     password: str = Field(..., min_length=8, max_length=256, description="Password (plaintext, sent over TLS)")
 
 
+class CreateUserRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=64, description="Username")
+    password: str = Field(..., min_length=8, max_length=256, description="Password (plaintext, sent over TLS)")
+    role: Literal["admin", "user"] = "user"
+    must_change_password: bool = False
+
+
+class UpdateRoleRequest(BaseModel):
+    role: Literal["admin", "user"]
+
+
+class ResetPasswordRequest(BaseModel):
+    new_password: str = Field(..., min_length=8, max_length=256, description="New password (plaintext, sent over TLS)")
+
+
 def _registration_enabled(conf: dict) -> bool:
     # A capability question, not a mode question: only a backend that can hold
     # users may offer self-registration. current_context() falls back to the
@@ -292,6 +307,21 @@ def _registration_enabled(conf: dict) -> bool:
     # directly), and that backend declares no user store.
     return (current_context().has_users
             and str(conf.get("auth.register.enabled", False)).lower() in ("true", "1", "yes"))
+
+
+_USERNAME_PATTERN = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{2,63}$")
+
+
+def _validate_username(username: str) -> None:
+    if not _USERNAME_PATTERN.fullmatch(username):
+        raise HTTPException(status_code=400, detail="Username must start with a letter and contain only letters, digits, underscores or hyphens (3-64 chars)")
+
+
+def _validate_password(password: str) -> None:
+    from common.util.password_util import validate_password_complexity
+    is_valid, reason = validate_password_complexity(password)
+    if not is_valid:
+        raise HTTPException(status_code=400, detail=f"Password does not meet complexity requirements: {reason}")
 
 
 @router.post("/auth/login")
@@ -331,12 +361,8 @@ async def register(request: RegisterRequest):
     conf = get_conf()
     if not _registration_enabled(conf):
         raise HTTPException(status_code=403, detail="Self-registration is disabled")
-    if not re.fullmatch(r"^[a-zA-Z][a-zA-Z0-9_-]{2,63}$", request.username):
-        raise HTTPException(status_code=400, detail="Username must start with a letter and contain only letters, digits, underscores or hyphens (3-64 chars)")
-    from common.util.password_util import validate_password_complexity
-    is_valid, reason = validate_password_complexity(request.password)
-    if not is_valid:
-        raise HTTPException(status_code=400, detail=f"Password does not meet complexity requirements: {reason}")
+    _validate_username(request.username)
+    _validate_password(request.password)
     from database.utils.user_store import create_user, user_exists
     if user_exists(request.username):
         raise HTTPException(status_code=409, detail="Username already exists")
@@ -390,6 +416,55 @@ async def delete_user_endpoint(username: str, _: Any = Depends(require_admin)):
         logger.info(f"User deleted: {username}")
         return ok(message=f"User '{username}' deleted")
     raise HTTPException(status_code=404, detail="User not found")
+
+
+@router.post("/auth/users", status_code=status.HTTP_201_CREATED)
+async def create_user_endpoint(request: CreateUserRequest, _: Any = Depends(require_admin)):
+    _validate_username(request.username)
+    _validate_password(request.password)
+    from database.utils.user_store import create_user, user_exists
+    if user_exists(request.username):
+        raise HTTPException(status_code=409, detail="Username already exists")
+    if not create_user(
+        request.username,
+        request.password,
+        role=request.role,
+        must_change_password=request.must_change_password,
+    ):
+        raise HTTPException(status_code=409, detail="Username already exists")
+    logger.info(f"User created by admin: {request.username} (role={request.role})")
+    return created(data={"username": request.username, "role": request.role}, message="User created successfully")
+
+
+@router.put("/auth/users/{username}/role")
+async def update_user_role_endpoint(username: str, request: UpdateRoleRequest,
+                                    _: Any = Depends(require_admin)):
+    if username == "admin":
+        raise HTTPException(status_code=403, detail="Cannot change admin role")
+    from database.utils.user_store import update_role, user_exists
+    if not user_exists(username):
+        raise HTTPException(status_code=404, detail="User not found")
+    if not update_role(username, request.role):
+        raise HTTPException(status_code=404, detail="User not found")
+    get_session_store().revoke_user(username)
+    logger.info(f"User role changed by admin: {username} -> {request.role}")
+    return ok(data={"username": username, "role": request.role}, message="User role updated")
+
+
+@router.post("/auth/users/{username}/reset-password")
+async def reset_user_password_endpoint(username: str, request: ResetPasswordRequest,
+                                       _: Any = Depends(require_admin)):
+    if username == "admin":
+        raise HTTPException(status_code=403, detail="Cannot reset admin password")
+    _validate_password(request.new_password)
+    from database.utils.user_store import update_password, user_exists
+    if not user_exists(username):
+        raise HTTPException(status_code=404, detail="User not found")
+    if not update_password(username, request.new_password):
+        raise HTTPException(status_code=404, detail="User not found")
+    get_session_store().revoke_user(username)
+    logger.info(f"User password reset by admin: {username}")
+    return ok(message=f"Password reset for user '{username}'")
 
 
 class ChangePasswordRequest(BaseModel):

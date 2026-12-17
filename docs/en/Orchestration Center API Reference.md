@@ -103,6 +103,22 @@ curl -X POST https://127.0.0.1:5001/rest/v1/orchestrate/auth/register \
   -d '{"username":"newuser","password":"<plaintext_password>"}'
 ```
 
+User administration (admin session required; PostgreSQL/MySQL mode only):
+```bash
+curl -X POST https://127.0.0.1:5001/rest/v1/orchestrate/auth/users \
+  -H "Authorization: Bearer <admin_token>" -H "Content-Type: application/json" \
+  -d '{"username":"operator","password":"<plaintext_password>","role":"user","must_change_password":true}'
+
+curl -X PUT https://127.0.0.1:5001/rest/v1/orchestrate/auth/users/operator/role \
+  -H "Authorization: Bearer <admin_token>" -H "Content-Type: application/json" \
+  -d '{"role":"admin"}'
+
+curl -X POST https://127.0.0.1:5001/rest/v1/orchestrate/auth/users/operator/reset-password \
+  -H "Authorization: Bearer <admin_token>" -H "Content-Type: application/json" \
+  -d '{"new_password":"<new_plaintext_password>"}'
+```
+`POST /auth/users` returns 201, 409 for a duplicate username and 400 for an invalid username or password. `PUT .../role` accepts `user` or `admin`; `POST .../reset-password` clears any pending forced-change flag. Both mutations revoke all sessions of the target user. The `admin` account cannot be deleted, have its role changed, or have its password reset through these endpoints (403); use `/auth/change-password` for its own password.
+
 **Programmatic login (same account, default `external.auth.mode=auto/user`):**
 
 ```bash

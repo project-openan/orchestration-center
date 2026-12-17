@@ -100,6 +100,22 @@ curl -X POST https://127.0.0.1:5001/rest/v1/orchestrate/auth/register \
   -d '{"username":"newuser","password":"<明文密码>"}'
 ```
 
+用户管理（需管理员会话；仅 PostgreSQL/MySQL 模式）：
+```bash
+curl -X POST https://127.0.0.1:5001/rest/v1/orchestrate/auth/users \
+  -H "Authorization: Bearer <管理员令牌>" -H "Content-Type: application/json" \
+  -d '{"username":"operator","password":"<明文密码>","role":"user","must_change_password":true}'
+
+curl -X PUT https://127.0.0.1:5001/rest/v1/orchestrate/auth/users/operator/role \
+  -H "Authorization: Bearer <管理员令牌>" -H "Content-Type: application/json" \
+  -d '{"role":"admin"}'
+
+curl -X POST https://127.0.0.1:5001/rest/v1/orchestrate/auth/users/operator/reset-password \
+  -H "Authorization: Bearer <管理员令牌>" -H "Content-Type: application/json" \
+  -d '{"new_password":"<新明文密码>"}'
+```
+`POST /auth/users` 成功返回 201，用户名重复返回 409，用户名或密码不合规返回 400。`PUT .../role` 仅接受 `user` 或 `admin`；`POST .../reset-password` 会清除待强制改密标记。两类变更都会撤销目标用户的全部会话。`admin` 账号不可删除、不可修改角色、也不可通过这些接口重置密码（403）；其自身密码请使用 `/auth/change-password`。
+
 **程序登录（与网页相同账号，默认 `external.auth.mode=auto/user`）：**
 
 ```bash
