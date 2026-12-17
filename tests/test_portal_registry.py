@@ -20,6 +20,8 @@ def registry(monkeypatch, account_session):
 
     def handle(request):
         seen.append(request)
+        if request.method == "POST" and request.url.path.endswith("/agent-cards"):
+            return httpx.Response(201, json={"results": [{"status": "registered"}]})
         if request.url.path.endswith("/stream"):
             return httpx.Response(200, text="data: ready\n\n", headers={"Content-Type": "text/event-stream"})
         if request.url.path.endswith("/manage"):
@@ -74,3 +76,39 @@ def test_registry_user_cannot_borrow_admin_permissions(registry):
     assert len(seen) == 1
     auth.get_session_store().revoke(token)
     assert client.get(BASE + "agent-cards").status_code == 401
+
+
+def test_portal_registration_is_admin_only_and_preserves_the_layer(registry):
+    seen, client, admin = registry
+    endpoint = BASE + "agent-cards"
+    payload = {"agentCards": [{"layer": "network", "agentCard": {"name": "sample"}}]}
+    assert client.post(endpoint, json=payload).status_code == 401
+    reader, _ = auth.get_session_store().create("reader", "user")
+    client.cookies.set("session_token", reader)
+    assert client.post(endpoint, json=payload).status_code == 403
+    client.cookies.set("session_token", admin)
+    assert client.post(endpoint, json=payload, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert client.post(endpoint, content="invalid").status_code == 415
+    assert client.post(endpoint + "/team/name", json=payload).status_code == 404
+    assert not seen
+    result = client.post(endpoint, json=payload)
+    assert result.status_code == 201
+    assert result.json()["results"][0]["status"] == "registered"
+    assert len(seen) == 1
+    assert seen[0].url.path == "/rest/v1/registry-center/agent-cards"
+    assert seen[0].content == result.request.content
+    assert "cookie" not in seen[0].headers
+
+
+@pytest.mark.parametrize("action", ["publish", "unpublish", "reject", "deprecate"])
+def test_review_actions_require_admin_and_exact_card_path(registry, action):
+    seen, client, admin = registry
+    endpoint = BASE + "agent-cards/team/site/" + action
+    reader, _ = auth.get_session_store().create("reader", "user")
+    client.cookies.set("session_token", reader)
+    assert client.post(endpoint, json={}).status_code == 403
+    client.cookies.set("session_token", admin)
+    assert client.post(endpoint + "/other", json={}).status_code == 404
+    assert not seen
+    assert client.post(endpoint, json={"remark": "review"}).is_success
+    assert seen[0].url.path.endswith("/team/site/" + action)

@@ -14,6 +14,7 @@ from orchestrate.server import auth
 
 router = APIRouter(prefix="/registry")
 _READ = {"agent-cards", "keys"}
+_REVIEW_ACTIONS = {"publish", "reject", "unpublish", "deprecate"}
 _ADMIN_READ = {"agent-cards/manage", "operation-logs", "agents/health",
                "agents/health/history", "agents/health/stream"}
 
@@ -29,9 +30,11 @@ def _authorize(method: str, resource: str, role: str) -> str:
     if method == "GET":
         public = resource in _READ or (card and len(parts) == 3)
         admin = resource in _ADMIN_READ or (card and len(parts) == 4 and parts[3] == "review-status")
-    else:
+    elif method == "POST":
         public = resource == "agent-cards/semantic-query"
-        admin = card and len(parts) == 4 and parts[3] == "publish"
+        admin = resource == "agent-cards" or (card and len(parts) == 4 and parts[3] in _REVIEW_ACTIONS)
+    else:
+        raise HTTPException(404, "Unknown registry operation")
     if not (public or admin):
         raise HTTPException(404, "Unknown registry operation")
     if admin and role != "admin":
