@@ -90,4 +90,4 @@
 | `GET` | `/psops/{workflow_id}` |
 | `DELETE` | `/psops/{workflow_id}` |
 
-`/registry/{resource}` 只转发注册中心白名单内的操作：读取 `agent-cards`、`keys` 及卡片详情；管理员可读取管理列表、审核轨迹、操作日志和健康信息，并可发布卡片。写请求带 `Sec-Fetch-Site: cross-site` 时返回 403，内容类型不是 `application/json` 时返回 415。未列出的资源返回 404，非管理员访问管理操作返回 403。偏好接口按账号保存插件启用状态，只影响界面展示。
+`/registry/{resource}` 只转发注册中心白名单内的操作：读取 `agent-cards`、`keys` 及卡片详情；管理员可读取管理列表、审核轨迹、操作日志和健康信息，并可注册、发布、拒绝、取消发布或废弃卡片。写请求带 `Sec-Fetch-Site: cross-site` 时返回 403，内容类型不是 `application/json` 时返回 415。未列出的资源返回 404，非管理员访问管理操作返回 403。偏好接口按账号保存插件启用状态，只影响界面展示。

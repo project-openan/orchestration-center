@@ -1184,8 +1184,8 @@ GET /api/v1/executions/{execution_id}  →  查询执行详情
 | GET | `/auth/plugins` | 读取当前账号的 `disabled_plugins` 与 `stored` |
 | PUT | `/auth/plugins` | 提交 `{"disabled_plugins":["execution-center"]}`；返回保存后的值与 `stored: true` |
 | POST | `/auth/change-password` | 修改当前账号密码；被要求强制改密的账号需先完成 |
-| GET / POST | `/registry/{resource}` | 注册中心白名单代理：GET 读取卡片、公钥、管理列表、审核轨迹、操作日志与健康信息；POST 仅允许语义查询与卡片发布 |
+| GET / POST | `/registry/{resource}` | 注册中心白名单代理：GET 读取卡片、公钥、管理列表、审核轨迹、操作日志与健康信息；POST 允许语义查询，卡片注册（`agent-cards`）与审核操作（`publish`、`reject`、`unpublish`、`deprecate`）仅限管理员 |
 
 名称中的空格等必须逐路径段 URL 编码；不存在删除全部方案包的 `DELETE /solution-packages`。沙箱接口见第 8 节。
 
-`disabled_plugins` 每项需匹配 `^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`，最多 256 项且不可重复；配置按账号保存，空列表表示显式启用全部插件，只影响 Portal 界面展示，不改变后端能力。`/registry/{resource}` 仅转发 `agent-cards`、`agent-cards/{organization}/{name}`、`keys`、`agent-cards/manage`、`agent-cards/{organization}/{name}/review-status`、`operation-logs`、`agents/health`、`agents/health/history`、`agents/health/stream`、`agent-cards/semantic-query` 与 `agent-cards/{organization}/{name}/publish`；未列出的资源返回 404，管理类操作要求管理员（403）。POST 必须是同站 JSON（跨站请求返回 403，非 JSON 返回 415）；上游不可用或返回非 JSON/非事件流时返回 502。
+`disabled_plugins` 每项需匹配 `^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`，最多 256 项且不可重复；配置按账号保存，空列表表示显式启用全部插件，只影响 Portal 界面展示，不改变后端能力。`/registry/{resource}` 仅转发 `agent-cards`、`agent-cards/{organization}/{name}`、`keys`、`agent-cards/manage`、`agent-cards/{organization}/{name}/review-status`、`operation-logs`、`agents/health`、`agents/health/history`、`agents/health/stream`、`agent-cards/semantic-query` 与 `agent-cards/{organization}/{name}/{action}`；未列出的资源返回 404，管理类操作要求管理员（403）。POST 必须是同站 JSON（跨站请求返回 403，非 JSON 返回 415）；上游不可用或返回非 JSON/非事件流时返回 502。
