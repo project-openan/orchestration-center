@@ -24,6 +24,10 @@ client_verify_server=true
 # config/ORCH_ACCESS_PASSWORD, never bake into an image.
 access_password=
 access_token_ttl=43200
+# Opt-in read-only guest browsing. When true, /auth/check returns
+# guest_allowed=true and anonymous GET/HEAD may read internal resources;
+# writes, /execute and /dispatch still require login. Default: false.
+# auth.guest.allowed=true
 
 # Account login Bearer is the default, independent of HTTPS/client verification.
 # Explicit bearer retains ORCH_API_TOKEN compatibility; mtls/custom are opt-in.

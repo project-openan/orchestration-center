@@ -176,6 +176,48 @@ class TestAuthMiddleware:
         response = await auth_middleware(request, _call_next)
         assert response.status_code == 401
 
+    async def test_guest_mode_allows_anonymous_get_as_guest(self, monkeypatch):
+        monkeypatch.setattr(auth_module, "is_auth_enabled", lambda: True)
+        monkeypatch.setattr(auth_module, "get_conf",
+                            lambda: {"enable_https": "false", "auth.guest.allowed": "true"})
+        request = _make_request("/rest/v1/orchestrate/workflows")
+        response = await auth_middleware(request, _call_next)
+        assert response.status_code == 200
+        assert request.state.user_identity == auth_module.GUEST_IDENTITY
+
+    @pytest.mark.parametrize("method", ["POST", "PUT", "DELETE"])
+    async def test_guest_mode_still_requires_login_for_writes(self, monkeypatch, method):
+        monkeypatch.setattr(auth_module, "is_auth_enabled", lambda: True)
+        monkeypatch.setattr(auth_module, "get_conf",
+                            lambda: {"enable_https": "false", "auth.guest.allowed": "true"})
+        request = _make_request("/rest/v1/orchestrate/workflows", method=method)
+        response = await auth_middleware(request, _call_next)
+        assert response.status_code == 401
+
+    @pytest.mark.parametrize("path", ["/rest/v1/orchestrate/execute", "/rest/v1/orchestrate/dispatch"])
+    async def test_guest_mode_never_allows_action_get_routes(self, monkeypatch, path):
+        monkeypatch.setattr(auth_module, "is_auth_enabled", lambda: True)
+        monkeypatch.setattr(auth_module, "get_conf",
+                            lambda: {"enable_https": "false", "auth.guest.allowed": "true"})
+        response = await auth_middleware(_make_request(path), _call_next)
+        assert response.status_code == 401
+
+    async def test_guest_mode_does_not_downgrade_invalid_token(self, monkeypatch):
+        monkeypatch.setattr(auth_module, "is_auth_enabled", lambda: True)
+        monkeypatch.setattr(auth_module, "get_conf",
+                            lambda: {"enable_https": "false", "auth.guest.allowed": "true"})
+        request = _make_request("/rest/v1/orchestrate/workflows", token="not-a-real-token")
+        response = await auth_middleware(request, _call_next)
+        assert response.status_code == 401
+
+    async def test_guest_mode_does_not_open_external_api_or_default_mode(self, monkeypatch):
+        monkeypatch.setattr(auth_module, "is_auth_enabled", lambda: True)
+        monkeypatch.setattr(auth_module, "get_conf",
+                            lambda: {"enable_https": "false", "auth.guest.allowed": "true"})
+        assert (await auth_middleware(_make_request("/api/v1/no-such-route"), _call_next)).status_code == 401
+        monkeypatch.setattr(auth_module, "get_conf", lambda: {"enable_https": "false"})
+        assert (await auth_middleware(_make_request("/rest/v1/orchestrate/workflows"), _call_next)).status_code == 401
+
     async def test_invalid_token_on_protected_path_is_401(self, monkeypatch):
         monkeypatch.setattr(auth_module, "is_auth_enabled", lambda: True)
         request = _make_request("/rest/v1/orchestrate/workflows", token="not-a-real-token")

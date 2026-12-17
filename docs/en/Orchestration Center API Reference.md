@@ -119,6 +119,8 @@ curl -X POST https://127.0.0.1:5001/rest/v1/orchestrate/auth/users/operator/rese
 ```
 `POST /auth/users` returns 201, 409 for a duplicate username and 400 for an invalid username or password. `PUT .../role` accepts `user` or `admin`; `POST .../reset-password` clears any pending forced-change flag. Both mutations revoke all sessions of the target user. The `admin` account cannot be deleted, have its role changed, or have its password reset through these endpoints (403); use `/auth/change-password` for its own password.
 
+Read-only guest browsing (opt-in via `auth.guest.allowed=true`): `/auth/check` reports `guest_allowed: true`. Unauthenticated `GET`/`HEAD` requests to read-only internal paths are served with the guest role; writes and the `/rest/v1/orchestrate/execute` and `/dispatch` actions still need a session. Admin-only routes reject the guest role, and the external `/api/v1/*` API is not opened to guests.
+
 **Programmatic login (same account, default `external.auth.mode=auto/user`):**
 
 ```bash
