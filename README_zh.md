@@ -294,6 +294,7 @@ flowchart TB
 - 登录请求将密码发送到后端（生产环境应使用 HTTPS 保证传输机密性），由后端使用版本化 bcrypt 哈希保存；旧哈希在成功登录后升级。
 - SQL 空用户库首次启动需注入 `OC_ADMIN_INITIAL_PASSWORD` 或配置 `admin_initial_password_file` 来创建 admin；无硬编码默认密码，已有账号不会重置。
 - 自助注册默认关闭；显式设置 `auth.register.enabled=true` 后才可注册。
+- 只读游客浏览默认关闭；设置 `auth.guest.allowed=true` 后门户才展示游客入口。此时 `/auth/check` 返回 `guest_allowed=true`，匿名 `GET`/`HEAD` 请求可只读访问内部 API 的只读路径；写请求以及 `/execute`、`/dispatch` 动作仍需登录，仅管理员可用的路由会拒绝游客角色。
 - 密码要求至少 8 位，且至少包含以下两类字符：数字、大写字母、小写字母、特殊字符。该策略在服务端强制校验（`common/util/password_util.validate_password_complexity`），而不仅仅是前端界面提示。
 
 **文件模式（`persistence_mode=file`）**：

@@ -1095,6 +1095,17 @@ class TestRegistrationAndUserAdmin:
         assert data[0]["username"] == "admin"
         assert data[0]["role"] == "admin"
 
+    def test_auth_check_reports_guest_mode(self, client, monkeypatch):
+        monkeypatch.setattr(fss, "get_conf", lambda: {"auth.guest.allowed": "true"})
+        response = client.get(f"{BASE}/auth/check")
+        assert response.status_code == 200
+        assert response.json()["data"]["guest_allowed"] is True
+
+    def test_auth_check_guest_mode_defaults_off(self, client):
+        response = client.get(f"{BASE}/auth/check")
+        assert response.status_code == 200
+        assert response.json()["data"]["guest_allowed"] is False
+
     def test_delete_user_rejects_admin_username(self, client):
         response = client.delete(f"{BASE}/auth/users/admin")
         assert response.status_code == 403

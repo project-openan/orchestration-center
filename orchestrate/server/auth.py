@@ -62,6 +62,10 @@ class SessionIdentity:
     must_change_password: bool = False
     subject_id: str | None = None
 
+
+# Anonymous read-only principal used only when auth.guest.allowed is enabled.
+GUEST_IDENTITY = SessionIdentity(username="guest", role="guest", must_change_password=False)
+
 # Browser sessions use an httpOnly cookie; public APIs require an explicit
 # Bearer header even if a cookie is present. Cookie name intentionally
 # differs from the old "?access_token=..." query param name it replaces
@@ -135,6 +139,12 @@ def is_auth_enabled() -> bool:
         return storage.users.has_any()
     # File mode: config-based auth
     return bool(conf.get("access_password", "").strip())
+
+
+def guest_mode_allowed(conf: dict | None = None) -> bool:
+    """Whether the Portal's read-only guest browsing mode is enabled."""
+    conf = get_conf() if conf is None else conf
+    return str(conf.get("auth.guest.allowed", False)).strip().lower() in ("true", "1", "yes")
 
 
 
@@ -430,6 +440,15 @@ def username_must_change_password(username: str | None) -> bool:
 # frontend_support_server.py) and exposes the same workflow CRUD/execute
 # surface as the internal API -- it must not sit outside the auth gate.
 _PROTECTED_PATH_PREFIXES = ("/rest/v1/orchestrate", "/psops")
+# These two internal routes perform work despite using GET. Guest mode may
+# read workflows and records, but it must never trigger an execution.
+_GUEST_BLOCKED_READ_PATHS = {"/rest/v1/orchestrate/execute", "/rest/v1/orchestrate/dispatch"}
+
+
+def _guest_read_allowed(path: str) -> bool:
+    normalized = path.rstrip("/") or "/"
+    return (normalized.startswith(_PROTECTED_PATH_PREFIXES)
+            and normalized not in _GUEST_BLOCKED_READ_PATHS)
 
 
 def is_cors_preflight(request: Request) -> bool:
@@ -521,6 +540,14 @@ async def auth_middleware(request: Request, call_next):
         return JSONResponse(status_code=503, content=error(503, "Account authentication is not configured"))
 
     if path in _PUBLIC_AUTH_PATHS:
+        return await call_next(request)
+
+    if (request.method in {"GET", "HEAD"} and not extract_token(request)
+            and guest_mode_allowed(get_conf()) and _guest_read_allowed(path)):
+        # The Portal turns the guest entry on only when auth.guest.allowed is
+        # true. A guest may read the internal resources; writes still need
+        # a real session, and the admin-only handlers reject the guest role.
+        request.state.user_identity = GUEST_IDENTITY
         return await call_next(request)
 
     try:

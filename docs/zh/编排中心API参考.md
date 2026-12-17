@@ -116,6 +116,8 @@ curl -X POST https://127.0.0.1:5001/rest/v1/orchestrate/auth/users/operator/rese
 ```
 `POST /auth/users` 成功返回 201，用户名重复返回 409，用户名或密码不合规返回 400。`PUT .../role` 仅接受 `user` 或 `admin`；`POST .../reset-password` 会清除待强制改密标记。两类变更都会撤销目标用户的全部会话。`admin` 账号不可删除、不可修改角色、也不可通过这些接口重置密码（403）；其自身密码请使用 `/auth/change-password`。
 
+只读游客浏览（通过 `auth.guest.allowed=true` 显式开启）：`/auth/check` 返回 `guest_allowed: true`。未认证的 `GET`/`HEAD` 请求可以游客角色只读访问内部路径；写请求以及 `/rest/v1/orchestrate/execute`、`/dispatch` 动作仍需登录。仅管理员可用的路由会拒绝游客角色，外部 `/api/v1/*` 接口不对游客开放。
+
 **程序登录（与网页相同账号，默认 `external.auth.mode=auto/user`）：**
 
 ```bash

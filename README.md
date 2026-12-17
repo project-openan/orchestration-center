@@ -361,6 +361,7 @@ The internal API (`/rest/v1/orchestrate/*`) is protected by token-based authenti
 - The password is sent to the backend with the login request (use HTTPS so it is encrypted in transit) and stored using versioned bcrypt hashes; legacy hashes are upgraded on successful login.
 - On an empty SQL user store, set `OC_ADMIN_INITIAL_PASSWORD` or `admin_initial_password_file` to create the first `admin`. No compiled-in password is used; existing users are never reset on restart.
 - Self-registration is disabled by default; explicitly set `auth.register.enabled=true` to enable it.
+- Read-only guest browsing is disabled by default; set `auth.guest.allowed=true` to let the Portal show its guest entry. `/auth/check` then returns `guest_allowed=true`, anonymous `GET`/`HEAD` requests to read-only internal API paths are served as a guest, and writes plus the `/execute` and `/dispatch` actions still require login. Admin-only routes reject the guest role.
 - Passwords must be at least 8 characters and include at least two of: a digit, an uppercase letter, a lowercase letter, a special character. Enforced server-side (`common/util/password_util.validate_password_complexity`), not just in the UI.
 
 **File mode (`persistence_mode=file`)**:
