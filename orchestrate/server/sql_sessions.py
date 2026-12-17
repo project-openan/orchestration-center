@@ -281,6 +281,20 @@ class SqlSessionStore:
         cur.execute("UPDATE account_auth_state SET auth_version = auth_version + 1 " "WHERE username = %s", (username,))
         cur.execute("DELETE FROM account_sessions WHERE username = %s", (username,))
 
+    def update_role(self, username, role):
+        if role not in {"admin", "user"}:
+            raise ValueError("role must be 'admin' or 'user'")
+        with _transaction(self.provider) as cur:
+            user = self._user_locked(cur, username)
+            if user is None:
+                return False
+            if user[3] == role:
+                return True
+            cur.execute("UPDATE users SET role = %s WHERE username = %s", (role, username))
+            self._state_locked(cur, username)
+            self._invalidate_locked(cur, username)
+        return True
+
     def update_password(self, username, new_password, *, expected_snapshot=None):
         from database.utils.user_store import _hash_password_bcrypt, _CURRENT_PASSWORD_SCHEME
 

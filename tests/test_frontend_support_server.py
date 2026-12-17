@@ -1106,6 +1106,102 @@ class TestRegistrationAndUserAdmin:
         assert response.status_code == 404
         assert "User not found" in response.json()["message"]
 
+    def test_create_user_passes_role_and_force_change_flag(self, client, monkeypatch):
+        monkeypatch.setattr("database.utils.user_store.user_exists", lambda username: False)
+        captured = {}
+
+        def fake_create(username, password, role="user", must_change_password=False):
+            captured.update(username=username, password=password, role=role,
+                            must_change_password=must_change_password)
+            return True
+
+        monkeypatch.setattr("database.utils.user_store.create_user", fake_create)
+        response = client.post(f"{BASE}/auth/users", json={
+            "username": "alice", "password": "Abcd1234!", "role": "admin",
+            "must_change_password": True,
+        })
+        assert response.status_code == 201
+        assert response.json()["data"] == {"username": "alice", "role": "admin"}
+        assert captured == {"username": "alice", "password": "Abcd1234!", "role": "admin",
+                            "must_change_password": True}
+
+    def test_create_user_rejects_duplicate_and_invalid_input(self, client, monkeypatch):
+        monkeypatch.setattr("database.utils.user_store.user_exists", lambda username: True)
+        duplicate = client.post(f"{BASE}/auth/users", json={
+            "username": "alice", "password": "Abcd1234!"})
+        assert duplicate.status_code == 409
+        assert "Username already exists" in duplicate.json()["message"]
+        invalid_name = client.post(f"{BASE}/auth/users", json={
+            "username": "1bad name", "password": "Abcd1234!"})
+        assert invalid_name.status_code == 400
+        weak_password = client.post(f"{BASE}/auth/users", json={
+            "username": "alice", "password": "abcdefgh"})
+        assert weak_password.status_code == 400
+        monkeypatch.setattr("database.utils.user_store.user_exists", lambda username: False)
+        monkeypatch.setattr("database.utils.user_store.create_user",
+                            lambda username, password, **kwargs: False)
+        conflict = client.post(f"{BASE}/auth/users", json={
+            "username": "alice", "password": "Abcd1234!"})
+        assert conflict.status_code == 409
+
+    def test_update_user_role_revokes_existing_sessions(self, client, monkeypatch):
+        from orchestrate.server import auth
+        monkeypatch.setattr("database.utils.user_store.user_exists", lambda username: True)
+        monkeypatch.setattr("database.utils.user_store.update_role", lambda username, role: True)
+        token, _ = auth.get_session_store().create("alice", "user")
+        response = client.put(f"{BASE}/auth/users/alice/role", json={"role": "admin"})
+        assert response.status_code == 200
+        assert response.json()["data"] == {"username": "alice", "role": "admin"}
+        assert auth.get_session_store().identity(token) is None
+
+    def test_update_role_protects_admin_and_validates_input(self, client, monkeypatch):
+        protected = client.put(f"{BASE}/auth/users/admin/role", json={"role": "user"})
+        assert protected.status_code == 403
+        monkeypatch.setattr("database.utils.user_store.user_exists", lambda username: True)
+        monkeypatch.setattr("database.utils.user_store.update_role", lambda username, role: False)
+        missing_after_check = client.put(f"{BASE}/auth/users/alice/role", json={"role": "admin"})
+        assert missing_after_check.status_code == 404
+        monkeypatch.setattr("database.utils.user_store.user_exists", lambda username: False)
+        missing = client.put(f"{BASE}/auth/users/ghost/role", json={"role": "admin"})
+        assert missing.status_code == 404
+        invalid = client.put(f"{BASE}/auth/users/alice/role", json={"role": "root"})
+        assert invalid.status_code == 422
+
+    def test_reset_password_updates_credentials_and_revokes_sessions(self, client, monkeypatch):
+        from orchestrate.server import auth
+        monkeypatch.setattr("database.utils.user_store.user_exists", lambda username: True)
+        captured = {}
+
+        def fake_update(username, new_password):
+            captured.update(username=username, new_password=new_password)
+            return True
+
+        monkeypatch.setattr("database.utils.user_store.update_password", fake_update)
+        token, _ = auth.get_session_store().create("alice", "user")
+        response = client.post(f"{BASE}/auth/users/alice/reset-password", json={
+            "new_password": "NewPassw0rd!"})
+        assert response.status_code == 200
+        assert captured == {"username": "alice", "new_password": "NewPassw0rd!"}
+        assert auth.get_session_store().identity(token) is None
+
+    def test_reset_password_protects_admin_and_validates_input(self, client, monkeypatch):
+        protected = client.post(f"{BASE}/auth/users/admin/reset-password", json={
+            "new_password": "NewPassw0rd!"})
+        assert protected.status_code == 403
+        weak = client.post(f"{BASE}/auth/users/alice/reset-password", json={
+            "new_password": "abcdefgh"})
+        assert weak.status_code == 400
+        monkeypatch.setattr("database.utils.user_store.user_exists", lambda username: True)
+        monkeypatch.setattr("database.utils.user_store.update_password",
+                            lambda username, new_password: False)
+        missing_after_check = client.post(f"{BASE}/auth/users/alice/reset-password", json={
+            "new_password": "NewPassw0rd!"})
+        assert missing_after_check.status_code == 404
+        monkeypatch.setattr("database.utils.user_store.user_exists", lambda username: False)
+        missing = client.post(f"{BASE}/auth/users/ghost/reset-password", json={
+            "new_password": "NewPassw0rd!"})
+        assert missing.status_code == 404
+
 
 class TestChangePasswordEndpoint:
     """POST /auth/change-password contract per persistence mode."""

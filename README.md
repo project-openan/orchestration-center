@@ -509,6 +509,9 @@ The 0.1.2 wheel lacks `agent_card_name`, which the center uses to filter AgentCa
 | `POST` | `/rest/v1/orchestrate/auth/logout` | Revoke the session token and clear its cookie |
 | `GET` | `/rest/v1/orchestrate/auth/check` | Check if auth is required, token validity, and registration availability |
 | `GET` | `/rest/v1/orchestrate/auth/users` | List all users (PostgreSQL/MySQL mode only) |
+| `POST` | `/rest/v1/orchestrate/auth/users` | Create a user (admin only; PostgreSQL/MySQL mode) |
+| `PUT` | `/rest/v1/orchestrate/auth/users/{username}/role` | Change a user's role (admin only; `admin` is protected) |
+| `POST` | `/rest/v1/orchestrate/auth/users/{username}/reset-password` | Reset a user's password (admin only; `admin` is protected) |
 | `DELETE` | `/rest/v1/orchestrate/auth/users/{username}` | Delete a user (admin cannot be deleted) |
 
 The Portal preference routes (`GET`/`PUT /rest/v1/orchestrate/auth/plugins`) and the

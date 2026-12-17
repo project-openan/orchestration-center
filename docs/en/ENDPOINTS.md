@@ -38,6 +38,9 @@ This inventory follows the service OpenAPI. Public operations use external authe
 | `PUT` | `/rest/v1/orchestrate/auth/plugins` |
 | `POST` | `/rest/v1/orchestrate/auth/register` |
 | `GET` | `/rest/v1/orchestrate/auth/users` |
+| `POST` | `/rest/v1/orchestrate/auth/users` |
+| `PUT` | `/rest/v1/orchestrate/auth/users/{username}/role` |
+| `POST` | `/rest/v1/orchestrate/auth/users/{username}/reset-password` |
 | `DELETE` | `/rest/v1/orchestrate/auth/users/{username}` |
 | `GET` | `/rest/v1/orchestrate/dispatch` |
 | `GET` | `/rest/v1/orchestrate/execute` |

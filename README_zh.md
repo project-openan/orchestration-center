@@ -414,6 +414,9 @@ HTTP 与 HTTPS 默认采用同样的账号认证。服务端 `verify_client=fals
 | `POST` | `/rest/v1/orchestrate/auth/logout` | 撤销会话令牌并清除其 Cookie |
 | `GET` | `/rest/v1/orchestrate/auth/check` | 检查认证状态、令牌有效性及注册可用性 |
 | `GET` | `/rest/v1/orchestrate/auth/users` | 列出所有用户（仅 PostgreSQL/MySQL 模式） |
+| `POST` | `/rest/v1/orchestrate/auth/users` | 创建用户（仅管理员；仅 PostgreSQL/MySQL 模式） |
+| `PUT` | `/rest/v1/orchestrate/auth/users/{username}/role` | 修改用户角色（仅管理员；`admin` 受保护） |
+| `POST` | `/rest/v1/orchestrate/auth/users/{username}/reset-password` | 重置用户密码（仅管理员；`admin` 受保护） |
 | `DELETE` | `/rest/v1/orchestrate/auth/users/{username}` | 删除用户（admin 不可删除） |
 
 Portal 插件偏好路由（`GET`/`PUT /rest/v1/orchestrate/auth/plugins`）与白名单注册中心代理（`GET`/`POST /rest/v1/orchestrate/registry/{resource}`）见[接口清单](docs/zh/ENDPOINTS.md)。

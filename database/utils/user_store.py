@@ -280,6 +280,30 @@ def delete_user(username: str) -> bool:
         close_resource(conn)
 
 
+def update_role(username: str, role: str) -> bool:
+    """Change a user's role. Returns True when the account was updated."""
+    if role not in {"admin", "user"}:
+        raise ValueError("role must be 'admin' or 'user'")
+    shared = _shared_auth_store()
+    if shared is not None:
+        return shared.update_role(username, role)
+    if not user_exists(username):
+        return False
+    conn = require_connection(create_connection())
+    try:
+        _, err = execute_query(
+            conn,
+            "UPDATE users SET role = %s WHERE username = %s",
+            (role, username),
+        )
+        if err:
+            raise_storage_error(err, "Update role")
+        logger.info(f"Role updated for user '{username}' to '{role}'")
+        return True
+    finally:
+        close_resource(conn)
+
+
 def has_any_user() -> bool:
     """Check if any user exists in the database.
 
