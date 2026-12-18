@@ -1,0 +1,145 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# All Rights Reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+#    Licensed under the Apache License, Version 2.0 (the "License"); you may
+#    not use this file except in compliance with the License. You may obtain
+#    a copy of the License at
+#
+#         http://www.apache.org/licenses/LICENSE-2.0
+#
+#    Unless required by applicable law or agreed to in writing, software
+#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+#    License for the specific language governing permissions and limitations
+#    under the License.
+
+"""The SPN domain agents' OMS tools and prompt-driven agent loop."""
+
+import pytest
+
+from samples.agents.agent_loop import run_agent_loop
+from samples.agents.spn_domain_agent import SPN_DOMAIN_PROMPT, SpnDomainAgentExecutor
+from samples.agents.spn_domain_agent_city2 import (
+    SPN_DOMAIN_CITY2_PROMPT,
+    SpnDomainAgentCity2Executor,
+)
+from samples.agents.spn_oms_data import (
+    city_tools,
+    list_local_services,
+    query_port_health,
+)
+
+
+class _ScriptedLlm:
+    def __init__(self, answers):
+        self._answers = iter(answers)
+        self.prompts = []
+
+    def ask_llm(self, prompt):
+        self.prompts.append(prompt)
+        return None, next(self._answers)
+
+
+def test_city_oms_evidence_differs_by_city_not_by_prompt():
+    city1 = list_local_services("City1")
+    city2 = list_local_services("City2")
+
+    assert city1[0]["port"].startswith("P781-")
+    assert city2[0]["port"].startswith("P882-")
+
+    health1 = query_port_health("City1", city1[0]["port"])
+    health2 = query_port_health("City2", city2[0]["port"])
+    assert health1["status"] == "down"
+    assert health1["optical_power_dbm"] == -28.0
+    assert "光模块" in health1["alarms"][0]
+    assert health2["status"] == "up"
+    assert health2["alarms"] == []
+
+
+def test_oms_tools_reject_unknown_city_or_port():
+    with pytest.raises(ValueError, match="Unknown city OMC"):
+        list_local_services("City9")
+    with pytest.raises(ValueError, match="not in the City2 OMC inventory"):
+        query_port_health("City2", "P781-unknown")
+
+
+def test_agent_loop_runs_tools_then_returns_the_final_report():
+    llm = _ScriptedLlm([
+        '{"tool": "list_local_services", "arguments": {}}',
+        '{"tool": "query_port_health", "arguments": {"port": "P781-珠江新城-PTN7900-23-TPA1EG24-17"}}',
+        '{"final": "诊断报告：端口 Down"}',
+    ])
+
+    result = run_agent_loop(llm, "你是域智能体。", city_tools("City1"))
+
+    assert result.report == "诊断报告：端口 Down"
+    assert [call.tool for call in result.tool_calls] == [
+        "list_local_services", "query_port_health",
+    ]
+    assert result.tool_calls[1].result["status"] == "down"
+    assert "观察（list_local_services）" in llm.prompts[1]
+    assert "观察（query_port_health）" in llm.prompts[2]
+
+
+def test_agent_loop_recovers_from_unknown_tool_and_tool_error():
+    llm = _ScriptedLlm([
+        '{"tool": "no_such_tool", "arguments": {}}',
+        '{"tool": "query_port_health", "arguments": {"port": "nope"}}',
+        '{"final": "报告"}',
+    ])
+
+    result = run_agent_loop(llm, "p", city_tools("City2"))
+
+    assert result.report == "报告"
+    assert result.tool_calls == ()
+    assert "未知工具" in llm.prompts[1]
+    assert "调用失败" in llm.prompts[2]
+
+
+def test_agent_loop_accepts_fenced_json():
+    llm = _ScriptedLlm(['```json\n{"final": "fenced report"}\n```'])
+    result = run_agent_loop(llm, "p", {})
+    assert result.report == "fenced report"
+
+
+def test_city1_domain_agent_diagnoses_from_tool_evidence(monkeypatch):
+    executor = SpnDomainAgentExecutor.__new__(SpnDomainAgentExecutor)
+    executor.prompt_template = SPN_DOMAIN_PROMPT
+    executor.llm = _ScriptedLlm([
+        '{"tool": "list_local_services", "arguments": {}}',
+        '{"tool": "query_port_health", "arguments": {"port": "P781-珠江新城-PTN7900-23-TPA1EG24-17"}}',
+        '{"final": "诊断结果：端口 P781 Down，光功率 -28dBm，光模块故障"}',
+    ])
+    published = []
+    monkeypatch.setattr(executor, "_self_trigger_recovery", lambda *args: published.append(args))
+
+    report = executor._execute_task(
+        "任务对象：专线业务名称：客户A粤东-粤西跨城专线", "task-1", "ctx-1"
+    )
+
+    assert report.startswith("诊断结果：")
+    assert len(published) == 1
+    diagnosis, task_input, task_id = published[0]
+    assert diagnosis == report
+    # the access port came from the OMS tools, not from the caller's task text
+    assert "接入端口名称：P781-珠江新城-PTN7900-23-TPA1EG24-17" in task_input
+    assert task_id == "task-1"
+
+
+def test_city2_domain_agent_uses_its_own_oms_tools():
+    executor = SpnDomainAgentCity2Executor.__new__(SpnDomainAgentCity2Executor)
+    executor.prompt_template = SPN_DOMAIN_CITY2_PROMPT
+    executor.llm = _ScriptedLlm([
+        '{"tool": "list_local_services", "arguments": {}}',
+        '{"tool": "query_port_health", "arguments": {"port": "P882-珠江新城-PTN7900-23-TPA1EG24-11"}}',
+        '{"final": "City2 正常"}',
+    ])
+
+    report = executor._execute_task("任务对象：专线业务名称：客户A粤东-粤西跨城专线")
+
+    assert report == "City2 正常"
+    # the evidence the model saw came from the City2 OMC tools
+    assert "P882-" in executor.llm.prompts[1]
+    assert "P781-" not in executor.llm.prompts[1]

@@ -49,7 +49,8 @@ def test_task_content_only_city1_requires_negotiation():
     city2_prompt = city2.metadata[TASK_T_EXTENSION_URI]
     assert "## 任务对象(Task Object)\n接入端口名称：\n" in city1_prompt
     assert "P781-" not in city1_prompt
-    assert "P882-珠江新城-PTN7900-23-TPA1EG24-11(cvlan=200)" in city2_prompt
+    assert "专线业务名称：客户A粤东-粤西跨城专线" in city2_prompt
+    assert "P882-" not in city2_prompt
     assert city1.metadata["templateUri"] == PRIVATE_LINE_COMPLAINT_URI
     assert city1.extensions == frozenset({TASK_T_EXTENSION_URI})
 

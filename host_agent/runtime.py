@@ -274,6 +274,7 @@ class HostAgentExecutor(AgentExecutor):
                         "Invalid role execution workflow", reason="WORKFLOW_SCHEMA") from exc
                 raise
             self._validate_workflow_host(workflow)
+            self._run_host_owned_steps_locally(workflow)
             steps = workflow.get("steps", []) if isinstance(workflow, dict) else getattr(workflow, "steps", [])
             for step in steps:
                 tasks = step.get("subtasks", []) if isinstance(step, dict) else getattr(step, "subtasks", [])
@@ -472,6 +473,40 @@ class HostAgentExecutor(AgentExecutor):
         declared = declared_host(workflow)
         if declared is not None and declared != self._host_name:
             raise ValueError(f"PSOP is declared for host {declared!r}, expected {self._host_name!r}")
+
+    def _run_host_owned_steps_locally(self, workflow) -> None:
+        """Run a step whose every task targets this host as the host's own work.
+
+        A PSOP generated from intent can assign a summary to the host agent as
+        an AllSuccess step instead of SelfLoop.  The engine only takes the local
+        branch for SelfLoop, so retype such a step here: the agent that owns the
+        work decides where it runs, not the step name or its declared type.
+        Accepts both the raw PSOP dict and the SDK's Workflow object.
+        """
+        if not self._host_name:
+            return
+        if isinstance(workflow, dict):
+            for step in workflow.get("steps") or []:
+                if not isinstance(step, dict) or step.get("type") == "SelfLoop":
+                    continue
+                agents = {
+                    str(task.get("agent") or "").strip()
+                    for task in (step.get("subtasks") or []) if isinstance(task, dict)
+                }
+                if agents == {self._host_name}:
+                    step["type"] = "SelfLoop"
+            return
+        from workflow_engine.core.models import StepType
+
+        for step in getattr(workflow, "steps", None) or []:
+            if getattr(step, "step_type", None) == StepType.SELF_LOOP:
+                continue
+            agents = {
+                str(getattr(task, "agent", "") or "").strip()
+                for task in (getattr(step, "subtasks", None) or [])
+            }
+            if agents == {self._host_name}:
+                step.step_type = StepType.SELF_LOOP
 
     async def _resolve_workflow(self, context: RequestContext, intent: str, *,
                                 trusted_snapshot: bool = False):

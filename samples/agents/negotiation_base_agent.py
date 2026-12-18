@@ -178,7 +178,7 @@ class NegotiationBaseAgentExecutor(AgentExecutor):
 
     def _negotiation_item_description(self, name: str) -> str:
         if name == "任务对象":
-            return "请提供本地市实际接入端口名称"
+            return "请提供被投诉专线的业务名称或接入端口名称"
         return "请提供投诉分类及OSS侧事件流水号"
 
     async def _request_negotiation(

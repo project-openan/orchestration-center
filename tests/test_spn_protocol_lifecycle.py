@@ -58,6 +58,7 @@ from workflow_engine import TaskStatus as EngineTaskStatus
 from host_agent.config import HostAgentConfig
 from host_agent.execution import HostExecutionTracker, host_event_state, host_final_state
 from host_agent.runtime import HostAgentExecutor
+from samples.agents.agent_loop import AgentLoopResult
 from samples.agents.assurance_agent import AssuranceAgentExecutor
 from samples.agents.energy_saving_agent import EnergySavingAgentExecutor
 from samples.agents.energy_saving_intent_agent import EnergySavingIntentAgentExecutor
@@ -185,7 +186,7 @@ def _recovery_result() -> dict:
 
 
 @pytest.mark.asyncio
-async def test_spn_host_negotiation_uses_current_city_task_data():
+async def test_spn_host_negotiation_uses_the_complaint_ticket_data():
     control_point = SpnControlPoint.__new__(SpnControlPoint)
     control_point.a2at_client = _NegotiationClient(["任务对象"])
     request = _proposal_request(
@@ -197,10 +198,11 @@ async def test_spn_host_negotiation_uses_current_city_task_data():
 
     context = A2atMessages.context_from_metadata(reply.content.metadata)
     assert context.performative is NegotiationPerformative.ACCEPT
-    assert "P882-珠江新城-PTN7900-23-TPA1EG24-11(cvlan=200)" in reply.content.metadata[
+    assert "专线业务名称：客户A粤东-粤西跨城专线" in reply.content.metadata[
         NEGOTIATION_T_EXTENSION_URI
     ]
     assert "P781-" not in reply.content.metadata[NEGOTIATION_T_EXTENSION_URI]
+    assert "P882-" not in reply.content.metadata[NEGOTIATION_T_EXTENSION_URI]
 
 
 @pytest.mark.asyncio
@@ -279,11 +281,12 @@ async def test_route_callback_evaluates_each_conditional_edge_independently(
 
 def test_spn_task_returns_diagnosis_without_notification_payload(monkeypatch):
     executor = SpnDomainAgentExecutor.__new__(SpnDomainAgentExecutor)
+    executor.prompt_template = "任务 {task}"
+    executor.llm = None
     published = []
     monkeypatch.setattr(
-        NegotiationBaseAgentExecutor,
-        "_execute_task",
-        lambda *args, **kwargs: "diagnosis-only",
+        "samples.agents.spn_domain_agent.run_agent_loop",
+        lambda *args, **kwargs: AgentLoopResult("diagnosis-only"),
     )
     monkeypatch.setattr(
         executor,
@@ -1028,8 +1031,8 @@ def test_execute_task_requires_a_llm_response():
 @pytest.mark.parametrize(
     "executor_factory, expected_object",
     [
-        (SpnDomainAgentExecutor, "P781-珠江新城-PTN7900-23-TPA1EG24-17(cvlan=100)"),
-        (SpnDomainAgentCity2Executor, "P882-珠江新城-PTN7900-23-TPA1EG24-11(cvlan=200)"),
+        (SpnDomainAgentExecutor, None),
+        (SpnDomainAgentCity2Executor, None),
         (AssuranceAgentExecutor, None),
         (EnergySavingAgentExecutor, None),
         (EnergySavingIntentAgentExecutor, None),
@@ -2013,7 +2016,7 @@ def test_complaint_data_prefers_structured_business_input():
     }
 
 
-def test_complaint_data_rejects_non_object_and_unknown_steps():
+def test_complaint_data_rejects_non_object_business_input():
     non_object = TaskRequest(
         execution_id="execution-1",
         task_id="task-1",
@@ -2027,8 +2030,30 @@ def test_complaint_data_rejects_non_object_and_unknown_steps():
     with pytest.raises(ValueError, match="must be an object"):
         complaint_data(non_object)
 
-    with pytest.raises(ValueError, match="No SPN complaint data configured"):
-        complaint_data(_task_request("diagnosis_city9", "Unknown Agent"))
+
+def test_complaint_data_is_ticket_level_for_every_agent_and_step():
+    city1 = complaint_data(_task_request("step1", "SPN Domain Agent City1"))
+    city2 = complaint_data(_task_request("step2", "SPN Domain Agent City2"))
+
+    # The ticket names the service; the access port, optical power and alarms
+    # belong to the city OMC and are looked up by the domain agent's tools.
+    assert city1 == city2
+    assert city1["任务对象"] == "专线业务名称：客户A粤东-粤西跨城专线"
+    assert "接入端口名称" not in city1["任务对象"]
+
+
+def test_task_content_rewrites_city1_section_for_a_generated_step_name():
+    generated = MetadataContent(
+        PRIVATE_LINE_COMPLAINT_URI,
+        "## 任务对象\nP781-珠江新城-PTN7900-23-TPA1EG24-17(cvlan=100)\n\n## 任务上下文\n投诉分类",
+        TASK_T_EXTENSION_URI,
+        None,
+    )
+    client = _GeneratedClient(generated)
+
+    content = task_content(client, _task_request("step1", "SPN Domain Agent City1"))
+
+    assert "## 任务对象(Task Object)" in content.metadata[TASK_T_EXTENSION_URI]
 
 
 def test_metadata_for_merges_protocol_layers_and_rejects_conflicts():
