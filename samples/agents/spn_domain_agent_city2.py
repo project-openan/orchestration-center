@@ -15,9 +15,7 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
-from samples.agents.agent_loop import run_agent_loop
-from samples.agents.negotiation_base_agent import NegotiationBaseAgentExecutor
-from samples.agents.spn_oms_data import city_tools
+from samples.agents.spn_agent_loop_executor import SpnAgentLoopExecutor
 
 SPN_DOMAIN_CITY2_PROMPT = """
 你是 City2（粤西 / Yuexi，广东西部）地市 OMC 的 SPN 域智能体，负责本地专线投诉诊断。
@@ -46,21 +44,8 @@ SPN_DOMAIN_CITY2_PROMPT = """
 """
 
 
-class SpnDomainAgentCity2Executor(NegotiationBaseAgentExecutor):
+class SpnDomainAgentCity2Executor(SpnAgentLoopExecutor):
+    """City2 (粤西 / Yuexi) SPN domain agent."""
 
-    def __init__(self) -> None:
-        super().__init__(
-            agent_prompt_template=SPN_DOMAIN_CITY2_PROMPT,
-            expected_task_object=None,
-        )
-
-    def _execute_task(self, user_input: str, task_id: str = None, context_id: str = None) -> str:
-        """Run the agent loop: plan -> local OMS tools -> observation -> report."""
-        loop = run_agent_loop(
-            self.llm,
-            self.prompt_template.replace("{task}", user_input),
-            city_tools("City2"),
-        )
-        if not loop.report:
-            raise RuntimeError("The SPN domain agent returned no diagnosis")
-        return loop.report
+    CITY = "City2"
+    PROMPT = SPN_DOMAIN_CITY2_PROMPT

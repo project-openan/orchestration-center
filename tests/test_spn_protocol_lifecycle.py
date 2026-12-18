@@ -283,11 +283,9 @@ def test_spn_task_returns_diagnosis_without_notification_payload(monkeypatch):
     executor = SpnDomainAgentExecutor.__new__(SpnDomainAgentExecutor)
     executor.prompt_template = "任务 {task}"
     executor.llm = None
+    executor._tools = lambda: {}
+    executor._loop_runner = lambda *args, **kwargs: AgentLoopResult("diagnosis-only")
     published = []
-    monkeypatch.setattr(
-        "samples.agents.spn_domain_agent.run_agent_loop",
-        lambda *args, **kwargs: AgentLoopResult("diagnosis-only"),
-    )
     monkeypatch.setattr(
         executor,
         "_self_trigger_recovery",

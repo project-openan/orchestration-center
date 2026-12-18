@@ -20,9 +20,7 @@ from datetime import UTC, datetime
 
 from loguru import logger
 
-from samples.agents.agent_loop import run_agent_loop
-from samples.agents.negotiation_base_agent import NegotiationBaseAgentExecutor
-from samples.agents.spn_oms_data import city_tools
+from samples.agents.spn_agent_loop_executor import SpnAgentLoopExecutor
 
 SPN_DOMAIN_PROMPT = """
 你是 City1（粤东 / Yuedong，广东东部）地市 OMC 的 SPN 域智能体，负责本地专线投诉诊断。
@@ -58,47 +56,41 @@ RECOVERY_PROMPT = """
 """
 
 
-class SpnDomainAgentExecutor(NegotiationBaseAgentExecutor):
+class SpnDomainAgentExecutor(SpnAgentLoopExecutor):
+    """City1 (粤东 / Yuedong) SPN domain agent."""
 
-    def __init__(self) -> None:
-        super().__init__(
-            agent_prompt_template=SPN_DOMAIN_PROMPT,
-            expected_task_object=None,
-        )
+    CITY = "City1"
+    PROMPT = SPN_DOMAIN_PROMPT
 
-    def _execute_task(self, user_input: str, task_id: str = None, context_id: str = None) -> str:
-        """Run the agent loop: plan -> local OMS tools -> observation -> report."""
-        loop = run_agent_loop(
-            self.llm,
-            self.prompt_template.replace("{task}", user_input),
-            city_tools("City1"),
-        )
-        diagnosis = loop.report
-        if not diagnosis:
-            raise RuntimeError("The SPN domain agent returned no diagnosis")
+    def _after_report(self, loop, user_input: str, task_id: str | None) -> str:
         self._self_trigger_recovery(
-            diagnosis,
+            loop.report,
             self._recovery_input(loop.tool_calls, user_input),
             task_id,
         )
-        return diagnosis
+        return loop.report
 
     @staticmethod
     def _recovery_input(tool_calls, task_input: str) -> str:
-        """Remember the local port the OMS tools returned, for the recovery push."""
+        """Remember the local port the OMS tools looked up, for the recovery push."""
         port = ""
         for call in tool_calls:
-            result = call.result
-            if isinstance(result, dict) and result.get("port"):
-                port = str(result["port"])
+            if call.tool == "query_port_health":
+                port = str(call.arguments.get("port") or "")
                 break
-            if isinstance(result, list):
-                for item in result:
-                    if isinstance(item, dict) and item.get("port"):
-                        port = str(item["port"])
-                        break
-                if port:
+        if not port:
+            for call in tool_calls:
+                result = call.result
+                if isinstance(result, dict) and result.get("port"):
+                    port = str(result["port"])
                     break
+                if isinstance(result, list):
+                    port = next(
+                        (str(item["port"]) for item in result
+                         if isinstance(item, dict) and item.get("port")), "",
+                    )
+                    if port:
+                        break
         return f"接入端口名称：{port}\n{task_input}" if port else task_input
 
     def _self_trigger_recovery(

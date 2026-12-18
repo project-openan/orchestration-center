@@ -17,14 +17,13 @@
 
 """The SPN domain agents' OMS tools and prompt-driven agent loop."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from samples.agents.agent_loop import run_agent_loop
-from samples.agents.spn_domain_agent import SPN_DOMAIN_PROMPT, SpnDomainAgentExecutor
-from samples.agents.spn_domain_agent_city2 import (
-    SPN_DOMAIN_CITY2_PROMPT,
-    SpnDomainAgentCity2Executor,
-)
+from samples.agents.spn_domain_agent import SpnDomainAgentExecutor
+from samples.agents.spn_domain_agent_city2 import SpnDomainAgentCity2Executor
 from samples.agents.spn_oms_data import (
     city_tools,
     list_local_services,
@@ -104,14 +103,25 @@ def test_agent_loop_accepts_fenced_json():
     assert result.report == "fenced report"
 
 
+def _fake_agent_runtime(monkeypatch, answers):
+    """Construct a real executor with a scripted LLM and no A2A-T server."""
+    llm = _ScriptedLlm(answers)
+    monkeypatch.setattr(
+        "samples.agents.negotiation_base_agent.get_llm_instance", lambda: llm
+    )
+    monkeypatch.setattr(
+        "samples.agents.negotiation_base_agent.create_a2at_server", lambda: object()
+    )
+    return llm
+
+
 def test_city1_domain_agent_diagnoses_from_tool_evidence(monkeypatch):
-    executor = SpnDomainAgentExecutor.__new__(SpnDomainAgentExecutor)
-    executor.prompt_template = SPN_DOMAIN_PROMPT
-    executor.llm = _ScriptedLlm([
+    llm = _fake_agent_runtime(monkeypatch, [
         '{"tool": "list_local_services", "arguments": {}}',
         '{"tool": "query_port_health", "arguments": {"port": "P781-珠江新城-PTN7900-23-TPA1EG24-17"}}',
         '{"final": "诊断结果：端口 P781 Down，光功率 -28dBm，光模块故障"}',
     ])
+    executor = SpnDomainAgentExecutor()
     published = []
     monkeypatch.setattr(executor, "_self_trigger_recovery", lambda *args: published.append(args))
 
@@ -126,20 +136,41 @@ def test_city1_domain_agent_diagnoses_from_tool_evidence(monkeypatch):
     # the access port came from the OMS tools, not from the caller's task text
     assert "接入端口名称：P781-珠江新城-PTN7900-23-TPA1EG24-17" in task_input
     assert task_id == "task-1"
+    assert "City1" in llm.prompts[0]
 
 
-def test_city2_domain_agent_uses_its_own_oms_tools():
-    executor = SpnDomainAgentCity2Executor.__new__(SpnDomainAgentCity2Executor)
-    executor.prompt_template = SPN_DOMAIN_CITY2_PROMPT
-    executor.llm = _ScriptedLlm([
+def test_city2_domain_agent_uses_its_own_oms_tools(monkeypatch):
+    llm = _fake_agent_runtime(monkeypatch, [
         '{"tool": "list_local_services", "arguments": {}}',
         '{"tool": "query_port_health", "arguments": {"port": "P882-珠江新城-PTN7900-23-TPA1EG24-11"}}',
         '{"final": "City2 正常"}',
     ])
+    executor = SpnDomainAgentCity2Executor()
 
     report = executor._execute_task("任务对象：专线业务名称：客户A粤东-粤西跨城专线")
 
     assert report == "City2 正常"
     # the evidence the model saw came from the City2 OMC tools
-    assert "P882-" in executor.llm.prompts[1]
-    assert "P781-" not in executor.llm.prompts[1]
+    assert "P882-" in llm.prompts[1]
+    assert "P781-" not in llm.prompts[1]
+    assert "City2" in llm.prompts[0]
+
+
+def test_spn_agent_executor_accepts_injected_tools_and_loop_runner(monkeypatch):
+    _fake_agent_runtime(monkeypatch, [])
+    seen = {}
+    loop_result = SimpleNamespace(report="injected report", tool_calls=())
+
+    def runner(llm, prompt, tools):
+        seen["prompt"] = prompt
+        seen["tools"] = tools
+        return loop_result
+
+    executor = SpnDomainAgentExecutor(
+        tools=lambda: {"ping": lambda: "pong"},
+        loop_runner=runner,
+    )
+
+    assert executor._execute_task("任务文本") == "injected report"
+    assert set(seen["tools"]) == {"ping"}
+    assert "任务文本" in seen["prompt"]
