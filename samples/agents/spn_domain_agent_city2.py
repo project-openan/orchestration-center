@@ -15,31 +15,37 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
-from samples.agents.negotiation_base_agent import NegotiationBaseAgentExecutor
+from samples.agents.spn_agent_loop_executor import SpnAgentLoopExecutor
 
 SPN_DOMAIN_CITY2_PROMPT = """
-You are an SPN Domain Agent simulator for City2 (Yuexi / Western Guangdong) OMC.
-You receive a private-line fault diagnosis task for the City2 area.
-Based on the received task, simulate a diagnosis result.
+你是 City2（粤西 / Yuexi，广东西部）地市 OMC 的 SPN 域智能体，负责本地专线投诉诊断。
 
-IMPORTANT: City2 (Yuexi / Western Guangdong) side is NORMAL in this scenario. The fault is on City1 (Yuedong / Eastern Guangdong) side.
-Your diagnosis should show City2 is healthy:
+你有以下本地 OMC 工具（通过 JSON 调用）：
+- list_local_services()：列出本地专线业务及其接入端口
+- query_port_health(port)：查询指定接入端口的状态、光功率与告警
 
-1. 诊断结果类型: 诊断成功
-2. 诊断结果详细信息: 广州地市OMC诊断结果 - 端口状态正常, 光功率-17dBm(正常范围), 无异常告警
-3. 修复建议: 广州地市无需修复, 故障不在此地市
-4. 故障根因列表: 无根因 (此地市正常)
+工作方式：
+1. 先调用工具取证，看到「观察」后再决定下一步；结论必须与工具返回的数据一致。
+2. 不要猜测；如果工具查不到，请如实说明。
+3. 证据齐全后给出最终报告。
 
-Format your response in Chinese as a structured diagnosis report.
+最终报告用中文，包含：
+- 诊断结果类型
+- 诊断结果详细信息（端口状态、光功率、告警）
+- 修复建议
+- 故障根因列表（若本地无故障，明确写「无根因（此地市正常）」）
 
-Task content: {task}
+只输出一个 JSON 对象，不要输出其他文字：
+- 调用工具：{"tool": "<工具名>", "arguments": {...}}
+- 最终报告：{"final": "<诊断报告全文>"}
+
+## 任务
+{task}
 """
 
 
-class SpnDomainAgentCity2Executor(NegotiationBaseAgentExecutor):
+class SpnDomainAgentCity2Executor(SpnAgentLoopExecutor):
+    """City2 (粤西 / Yuexi) SPN domain agent."""
 
-    def __init__(self) -> None:
-        super().__init__(
-            agent_prompt_template=SPN_DOMAIN_CITY2_PROMPT,
-            expected_task_object="P882-珠江新城-PTN7900-23-TPA1EG24-11(cvlan=200)",
-        )
+    CITY = "City2"
+    PROMPT = SPN_DOMAIN_CITY2_PROMPT

@@ -20,31 +20,32 @@ from datetime import UTC, datetime
 
 from loguru import logger
 
-from samples.agents.negotiation_base_agent import NegotiationBaseAgentExecutor
+from samples.agents.spn_agent_loop_executor import SpnAgentLoopExecutor
 
 SPN_DOMAIN_PROMPT = """
-You are an SPN Domain Agent simulator for City1 (Yuedong (Eastern Guangdong)) OMC.
-You receive a private-line fault diagnosis task for the Yuedong (Eastern Guangdong) area.
-Based on the received task, simulate a diagnosis result.
+你是 City1（粤东 / Yuedong，广东东部）地市 OMC 的 SPN 域智能体，负责本地专线投诉诊断。
 
-IMPORTANT: Yuedong (Eastern Guangdong) side has a FAULT. Your response must include:
+你有以下本地 OMC 工具（通过 JSON 调用）：
+- list_local_services()：列出本地专线业务及其接入端口
+- query_port_health(port)：查询指定接入端口的状态、光功率与告警
 
-1. 诊断结果类型: 诊断成功
-2. 诊断结果详细信息: 粤东地市OMC诊断结果 - 端口Down, 光功率-28dBm(低于阈值), 存在故障
-3. 修复方案: 更换粤东侧OMC端口光模块, 恢复端口Down状态。此修复方案需要人工授权后执行。
-   修复方案字段: needs_authorization=true, risk_level=medium
-4. 故障根因列表:
-   - 故障根因名称: 粤东侧OMC端口光模块故障
-   - 详细描述: 客户A粤东-粤西间专线中断, 粤东OMC告警端口Down, 光功率-28dBm低于正常阈值
-   - 修复建议: 更换粤东侧OMC端口光模块, 需要人工授权后执行
-   - 资源对象标识: port-yuedong-omc-01
-   - 资源对象类型: 端口
-   - 资源对象名称: 粤东OMC端口01
-   - 详细位置: 粤东地市OMC机房
+工作方式：
+1. 先调用工具取证，看到「观察」后再决定下一步；结论必须与工具返回的数据一致。
+2. 不要猜测；如果工具查不到，请如实说明。
+3. 证据齐全后给出最终报告。
 
-Format your response in Chinese as a structured diagnosis report.
+最终报告用中文，包含：
+- 诊断结果类型
+- 诊断结果详细信息（端口状态、光功率、告警）
+- 修复建议
+- 故障根因列表（根因名称、详细描述、修复建议、资源对象标识、资源对象类型、资源对象名称、详细位置）
 
-Task content: {task}
+只输出一个 JSON 对象，不要输出其他文字：
+- 调用工具：{"tool": "<工具名>", "arguments": {...}}
+- 最终报告：{"final": "<诊断报告全文>"}
+
+## 任务
+{task}
 """
 
 RECOVERY_PROMPT = """
@@ -55,19 +56,42 @@ RECOVERY_PROMPT = """
 """
 
 
-class SpnDomainAgentExecutor(NegotiationBaseAgentExecutor):
+class SpnDomainAgentExecutor(SpnAgentLoopExecutor):
+    """City1 (粤东 / Yuedong) SPN domain agent."""
 
-    def __init__(self) -> None:
-        super().__init__(
-            agent_prompt_template=SPN_DOMAIN_PROMPT,
-            expected_task_object="P781-珠江新城-PTN7900-23-TPA1EG24-17(cvlan=100)",
+    CITY = "City1"
+    PROMPT = SPN_DOMAIN_PROMPT
+
+    def _after_report(self, loop, user_input: str, task_id: str | None) -> str:
+        self._self_trigger_recovery(
+            loop.report,
+            self._recovery_input(loop.tool_calls, user_input),
+            task_id,
         )
+        return loop.report
 
-    def _execute_task(self, user_input: str, task_id: str = None, context_id: str = None) -> str:
-        """Return diagnosis through Task-T and publish recovery only via Notification-T."""
-        diagnosis = super()._execute_task(user_input, task_id, context_id)
-        self._self_trigger_recovery(diagnosis, user_input, task_id)
-        return diagnosis
+    @staticmethod
+    def _recovery_input(tool_calls, task_input: str) -> str:
+        """Remember the local port the OMS tools looked up, for the recovery push."""
+        port = ""
+        for call in tool_calls:
+            if call.tool == "query_port_health":
+                port = str(call.arguments.get("port") or "")
+                break
+        if not port:
+            for call in tool_calls:
+                result = call.result
+                if isinstance(result, dict) and result.get("port"):
+                    port = str(result["port"])
+                    break
+                if isinstance(result, list):
+                    port = next(
+                        (str(item["port"]) for item in result
+                         if isinstance(item, dict) and item.get("port")), "",
+                    )
+                    if port:
+                        break
+        return f"接入端口名称：{port}\n{task_input}" if port else task_input
 
     def _self_trigger_recovery(
         self,
