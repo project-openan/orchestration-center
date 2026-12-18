@@ -50,11 +50,8 @@ DEFAULT_HOST_AGENT_NAME = "Host Agent"
 
 def configured_host_agent_name() -> str:
     """The host that executes generated PSOPs: the setting the dispatcher uses."""
-    try:
-        from common.util.config_util import get_conf
-        name = str(get_conf().get("workflow_host_agent_name") or "").strip()
-    except Exception:  # no config in unit tests / standalone use
-        name = ""
+    from common.util.config_util import get_conf
+    name = str(get_conf().get("workflow_host_agent_name") or "").strip()
     return name or DEFAULT_HOST_AGENT_NAME
 
 
