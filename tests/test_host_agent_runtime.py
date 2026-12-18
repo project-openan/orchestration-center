@@ -390,42 +390,6 @@ async def test_plain_host_passes_only_referenced_worker_cards_to_the_sdk(monkeyp
         assert queue.events[-1].status.state == TaskState.TASK_STATE_COMPLETED
 
 
-@pytest.mark.asyncio
-async def test_host_owned_step_runs_locally_whatever_its_type_or_name(monkeypatch):
-    from workflow_engine import JumpCondition, Task, Workflow, WorkflowStep
-
-    executor = _executor()
-    executor._host_name = "host"
-    executor._workflow_repository.find.return_value = Workflow(
-        id="wf-generated",
-        name="generated workflow",
-        steps=[
-            WorkflowStep(name="step1", subtasks=[Task(agent="worker", description="diagnose")],
-                         next=[JumpCondition(step="step2")]),
-            WorkflowStep(name="step2", subtasks=[Task(agent="host", description="summarize")],
-                         next=[JumpCondition(step="endNode")]),
-        ],
-    )
-    captured = {}
-
-    async def run(**kwargs):
-        captured["psop"] = kwargs["psop"]
-        yield {"type": "complete", "data": {"status": "success"}}
-
-    executor._load_agent_cards = AsyncMock(return_value=[])
-    executor._engine_client_factory = DefaultEngineClientFactory()
-    executor._control_point_factory = lambda _: None
-    monkeypatch.setattr("host_agent.runtime.execute_psop", run)
-    queue = _EventQueue()
-
-    await executor.execute(_context(), queue)
-
-    by_name = {step.name: step for step in captured["psop"].steps}
-    assert by_name["step2"].step_type.value == "SelfLoop"
-    assert by_name["step1"].step_type.value == "AllSuccess"
-    assert queue.events[-1].status.state == TaskState.TASK_STATE_COMPLETED
-
-
 async def _execute_sdk_sequence(monkeypatch, events):
     executor = _executor()
     queue = _EventQueue()

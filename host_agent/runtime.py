@@ -80,7 +80,6 @@ from host_agent.role_execution import RoleExecutionBridge
 from host_agent.role_snapshot import read_role_snapshot, validated_agent_cards
 from host_agent.utils import detect_language
 from host_agent.workflow_repository import OrchestrationWorkflowRepository, declared_host
-from host_agent.workflow_normalization import run_host_owned_steps_locally
 
 
 class HostAgentEventCallback(EventCallback):
@@ -275,7 +274,6 @@ class HostAgentExecutor(AgentExecutor):
                         "Invalid role execution workflow", reason="WORKFLOW_SCHEMA") from exc
                 raise
             self._validate_workflow_host(workflow)
-            workflow = run_host_owned_steps_locally(workflow, self._host_name)
             steps = workflow.get("steps", []) if isinstance(workflow, dict) else getattr(workflow, "steps", [])
             for step in steps:
                 tasks = step.get("subtasks", []) if isinstance(step, dict) else getattr(step, "subtasks", [])

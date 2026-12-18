@@ -21,7 +21,7 @@ import pytest
 from a2a.types import AgentCard, AgentSkill
 
 from orchestrate.core.model.preflow import PreFlow
-from orchestrate.core.model.psop import PSOP
+from orchestrate.core.model.psop import PSOP, StepType
 from orchestrate.core.psop_generator import PsopGenerator, WorkflowGeneratorError
 from orchestrate.core.role_generation import RoleGenerationContext, RoleGenerationError
 from tests.role_generation_helpers import JsonModel, catalog_payload, planning_draft
@@ -292,3 +292,64 @@ def test_sop_prompt_directs_the_model_to_omit_unsupported_actions(monkeypatch):
     assert "Leave unsupported source actions out of the output" in prompt
     assert "plan the flow using the available skills" in prompt
     assert "Keep transitions and context references consistent with the selected actions" in prompt
+
+
+def _host_card():
+    return _card("Host Agent", [AgentSkill(id="aggregate", name="Result Aggregation")])
+
+
+def test_host_owned_step_is_generated_as_self_loop(monkeypatch):
+    """The host's own work (e.g. the final summary) is a SelfLoop step.
+
+    The engine takes the local branch only for SelfLoop and reads the host from
+    SelfLoop tasks, so a PSOP generated from intent must not dispatch the
+    host's own work to the host agent as a remote AllSuccess step.
+    """
+    draft = {"name": "WF", "steps": [
+        {"name": "diagnose", "subtasks": [
+            {"agent": "catalog", "skill": "s2", "description": "Diagnose the complaint"},
+        ], "next": [{"step": "summary", "condition": ""}]},
+        {"name": "summary", "subtasks": [
+            {"agent": "catalog", "skill": "s1", "description": "Summarize the results"},
+        ], "next": []},
+    ]}
+    model = JsonModel(draft)
+    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
+    monkeypatch.setattr(
+        "orchestrate.core.psop_generator.configured_host_agent_name", lambda: "Host Agent"
+    )
+
+    workflow = PsopGenerator().generate_from_intent(
+        "Diagnose then summarize", [_card("Worker A"), _host_card()]
+    )
+
+    steps = {step.name: step for step in workflow.steps}
+    assert steps["summary"].type == StepType.SELF_LOOP
+    assert steps["diagnose"].type == StepType.ALL_SUCCESS
+    assert workflow.workflow_host_name() == "Host Agent"
+    assert "Host Agent" in model.prompts[0]
+
+
+def test_only_steps_entirely_owned_by_the_host_become_self_loop(monkeypatch):
+    draft = {"name": "WF", "steps": [
+        {"name": "mixed", "subtasks": [
+            {"agent": "catalog", "skill": "s1", "description": "Aggregate with the host"},
+            {"agent": "catalog", "skill": "s2", "description": "Diagnose"},
+        ], "next": []},
+        {"name": "local", "type": "SelfLoop", "subtasks": [
+            {"agent": "catalog", "skill": "s1", "description": "Host handles locally"},
+        ], "next": []},
+    ]}
+    model = JsonModel(draft)
+    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
+    monkeypatch.setattr(
+        "orchestrate.core.psop_generator.configured_host_agent_name", lambda: "Host Agent"
+    )
+
+    workflow = PsopGenerator().generate_from_intent(
+        "Aggregate", [_card("Worker A"), _host_card()]
+    )
+
+    steps = {step.name: step for step in workflow.steps}
+    assert steps["mixed"].type == StepType.ALL_SUCCESS
+    assert steps["local"].type == StepType.SELF_LOOP
