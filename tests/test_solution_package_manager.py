@@ -21,7 +21,7 @@ import pytest
 import tempfile
 import shutil
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 from orchestrate.solution_package.manager import SolutionPackageManager
 
@@ -33,7 +33,7 @@ def test_bundled_demo_record_matches_canonical_sample_and_original_pdf():
     """The tracked runtime seed must not diverge from the sample seed from main."""
     root = Path(__file__).resolve().parents[1]
     runtime_seed = root / "data" / "solution_packages" / f"{DEMO_PACKAGE}.json"
-    canonical_seed = root / "samples" / "solution_packages" / f"{DEMO_PACKAGE}.json"
+    canonical_seed = root / "resources" / "solution_packages" / f"{DEMO_PACKAGE}.json"
     record = json.loads(runtime_seed.read_text(encoding="utf-8"))
     assert record == json.loads(canonical_seed.read_text(encoding="utf-8"))
     assert record["pdf_filename"] == f"{DEMO_PACKAGE}.pdf"
@@ -50,9 +50,9 @@ def test_default_demo_seeding_keeps_custom_storage_empty_and_existing_imports_in
     monkeypatch.setattr(manager_module, "__file__",
                         str(tmp_path / "orchestrate" / "solution_package" / "manager.py"))
     monkeypatch.delenv("TESTING", raising=False)
-    seeds = tmp_path / "samples" / "solution_packages"
+    seeds = tmp_path / "resources" / "solution_packages"
     seeds.mkdir(parents=True)
-    shutil.copyfile(root / "samples" / "solution_packages" / f"{DEMO_PACKAGE}.json",
+    shutil.copyfile(root / "resources" / "solution_packages" / f"{DEMO_PACKAGE}.json",
                     seeds / f"{DEMO_PACKAGE}.json")
 
     custom = SolutionPackageManager(storage_dir=str(tmp_path / "custom"))
@@ -76,9 +76,9 @@ def test_default_seeding_tops_up_new_packages_without_overwriting_existing(tmp_p
     monkeypatch.setattr(manager_module, "__file__",
                         str(tmp_path / "orchestrate" / "solution_package" / "manager.py"))
     monkeypatch.delenv("TESTING", raising=False)
-    seeds = tmp_path / "samples" / "solution_packages"
+    seeds = tmp_path / "resources" / "solution_packages"
     seeds.mkdir(parents=True)
-    shutil.copyfile(root / "samples" / "solution_packages" / f"{DEMO_PACKAGE}.json",
+    shutil.copyfile(root / "resources" / "solution_packages" / f"{DEMO_PACKAGE}.json",
                     seeds / f"{DEMO_PACKAGE}.json")
 
     # first deployment generation: only the demo package ships as a seed
@@ -115,7 +115,7 @@ def test_testing_mode_disables_default_demo_copy(tmp_path, monkeypatch):
     monkeypatch.setattr(manager_module, "__file__",
                         str(tmp_path / "orchestrate" / "solution_package" / "manager.py"))
     monkeypatch.setenv("TESTING", "true")
-    seeds = tmp_path / "samples" / "solution_packages"
+    seeds = tmp_path / "resources" / "solution_packages"
     seeds.mkdir(parents=True)
     (seeds / "demo.json").write_text("{}", encoding="utf-8")
     assert SolutionPackageManager().retrieve_all() == []

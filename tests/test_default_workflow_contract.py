@@ -23,7 +23,7 @@ def test_all_seed_links_and_skills_resolve_in_planning_catalog():
     import json
     workflows = {psop.id: psop for path in SEEDS.glob('*.json')
                  for psop in [PSOP.model_validate_json(path.read_text(encoding='utf-8'))]}
-    packages = [json.loads(path.read_text(encoding='utf-8')) for path in (ROOT/'samples'/'solution_packages').glob('*.json')]
+    packages = [json.loads(path.read_text(encoding='utf-8')) for path in (ROOT/'resources'/'solution_packages').glob('*.json')]
     assert len(workflows) == len(packages) == 19
     assert {package['workflow_id'] for package in packages} == workflows.keys()
     for workflow in workflows.values():

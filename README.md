@@ -128,7 +128,7 @@ sequenceDiagram
 | **Dual API Layer** | Internal API (`/rest/v1/orchestrate/*`) for the frontend + External API (`/api/v1/*`) for third-party integration |
 | **SSE Streaming** | Execution phases, SDK task/step/agent events and complete/error/cancelled results; see the API event contract |
 | **Pluggable Storage** | File-based JSON, PostgreSQL or MySQL persistence via HandlerRegistry |
-| **Template Marketplace** | Bundled cross-city SPN diagnosis template; add reviewed templates under samples/workflow_templates/ |
+| **Template Marketplace** | Bundled cross-city SPN diagnosis template; add reviewed templates under resources/workflow_templates/ |
 | **Sample Agents** | 3 sample A2A agents (Host Agent + two SPN domain agents) for testing and demonstration |
 
 MySQL setup, storage boundaries and container instructions: [MySQL persistence](docs/en/MySQL%20Persistence.md).

@@ -101,7 +101,7 @@ class AgentCardLoader:
     Load AgentCards from all YAML/JSON files in a directory.
 
     Usage:
-        loader = AgentCardLoader(Path("samples/agentcard"))
+        loader = AgentCardLoader(Path("etc/agentcard"))
         cards = loader.get_all_agent_cards()
     """
 

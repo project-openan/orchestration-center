@@ -40,7 +40,7 @@ class SolutionPackageManager:
              or get_conf().get("data_dir")
              or project_root / "data") / "solution_packages")
         self._default_storage_dir = self.storage_dir
-        self.seed_dir = project_root / "samples" / "solution_packages"
+        self.seed_dir = project_root / "resources" / "solution_packages"
         self._injected = documents
         self._custom = storage_dir is not None
         root = self.storage_dir.parent if self.storage_dir.name == "solution_packages" else self.storage_dir
