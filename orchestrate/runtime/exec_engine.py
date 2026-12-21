@@ -33,6 +33,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import suppress
+from copy import deepcopy
 from pathlib import Path
 
 from a2a.types import Part
@@ -41,8 +42,9 @@ from pydantic import ValidationError
 from workflow_engine import A2ATransport, MessageContent, WorkflowEngineClient
 from workflow_engine.client.agentcard_normalizer import agent_card_name
 
-from host_agent.dispatch_proof import PSOP_REVISION_KEY, write_center_dispatch_proof
 from host_agent.dispatch_auth import PROOF_KEY, DispatchValidationError, sign_dispatch
+from host_agent.dispatch_proof import PSOP_REVISION_KEY, write_center_dispatch_proof
+from host_agent.progress import finish_running_tasks
 from orchestrate.core.catalog_gate import has_role_tasks
 from orchestrate.core.model.psop import PSOP, TaskStatus
 from orchestrate.core.model.role_execution_snapshot import binding_metadata
@@ -50,7 +52,9 @@ from orchestrate.core.shared_handlers import SharedHandlers
 from orchestrate.persistence.errors import RoleReferenceError
 from orchestrate.persistence.execution_observation import psop_revision
 from orchestrate.runtime.instance_projection import (
-    ResolutionError, ResolutionRequest, resolve_execution_plan,
+    ResolutionError,
+    ResolutionRequest,
+    resolve_execution_plan,
 )
 
 try:
@@ -352,6 +356,7 @@ class OrchestrationEngine:
                 metadata=dispatch_metadata,
             )
             terminal_emitted = False
+            host_snapshot = None
             async for response in engine_client.stream_message(
                 target_agent, content,
             ):
@@ -385,6 +390,23 @@ class OrchestrationEngine:
 
                 if event["type"] in {"complete", "error", "cancelled"}:
                     terminal_emitted = True
+                if psop_model is None:
+                    kind = event["type"]
+                    if kind == "psop_update" and isinstance(event.get("data"), dict):
+                        snapshot = event["data"].get("psop")
+                        if isinstance(snapshot, dict):
+                            host_snapshot = snapshot
+                    elif host_snapshot is not None and kind in {"error", "cancelled"}:
+                        # A2A can terminate without a final Host projection. Close
+                        # the display copy before SSE and history see the terminal.
+                        snapshot = deepcopy(host_snapshot)
+                        if finish_running_tasks(snapshot, "failed" if kind == "error" else "cancelled"):
+                            host_snapshot = snapshot
+                            yield {
+                                "type": "psop_update",
+                                "data": {"psop": snapshot},
+                                "timestamp": time.time(),
+                            }
                 for shaped in self._shape_psop_update(event, psop_model):
                     yield shaped
 

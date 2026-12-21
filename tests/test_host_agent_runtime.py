@@ -1053,6 +1053,14 @@ async def test_real_execute_psop_flattens_the_host_projector_events():
     )
     projector = HostProgressProjector(workflow)
 
+    reported_events = []
+    reported_outcomes = []
+    observation = SimpleNamespace(
+        observe=lambda kind, data: reported_events.append(kind),
+        finish=reported_outcomes.append,
+    )
+    reporter = SimpleNamespace(begin=lambda *args, **kwargs: observation)
+
     class LocalTasks(ControlPoint):
         async def on_self_task(self, request):
             return TaskResult(success=True, outputs=())
@@ -1062,7 +1070,7 @@ async def test_real_execute_psop_flattens_the_host_projector_events():
         return [update, event] if update is not None else event
 
     events = [event async for event in execute_psop(
-        psop=workflow, agent_cards=[], control_point=LocalTasks(), on_event=on_event,
+        psop=workflow, agent_cards=[], control_point=LocalTasks(), on_event=on_event, reporter=reporter,
     )]
     assert [event["type"] for event in events[:2]] == ["psop_update", "start"]
     updates = [event["data"]["psop"] for event in events if event["type"] == "psop_update"]
@@ -1070,6 +1078,8 @@ async def test_real_execute_psop_flattens_the_host_projector_events():
         "pending", "running", "success",
     ]
     assert events[-1]["type"] == "close"
+    assert reported_events == [event["type"] for event in events if event["type"] != "psop_update"]
+    assert reported_outcomes == ["succeeded"]
 
 
 @pytest.mark.parametrize(

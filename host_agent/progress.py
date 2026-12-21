@@ -134,6 +134,23 @@ def workflow_snapshot(workflow: Any) -> dict[str, Any]:
     }
 
 
+def finish_running_tasks(snapshot: dict[str, Any], status: str) -> bool:
+    """Apply a terminal status to the running tasks of a wire snapshot."""
+    steps = snapshot.get("steps")
+    if not isinstance(steps, list):
+        return False
+    changed = False
+    for step in steps:
+        subtasks = step.get("subtasks") if isinstance(step, dict) else None
+        if not isinstance(subtasks, list):
+            continue
+        for task in subtasks:
+            if isinstance(task, dict) and task.get("status") == "running":
+                task["status"] = status
+                changed = True
+    return changed
+
+
 class HostProgressProjector:
     """Project Host-resolved PSOP progress onto SDK task events.
 
@@ -183,15 +200,6 @@ class HostProgressProjector:
         subtasks[index]["status"] = status
         return True
 
-    def _finish_running(self, status: str) -> bool:
-        changed = False
-        for step in self._snapshot["steps"]:
-            for task in step["subtasks"]:
-                if task["status"] == "running":
-                    task["status"] = status
-                    changed = True
-        return changed
-
     def initial_event(self) -> dict[str, Any] | None:
         """Take the first snapshot so execution can publish it before any SDK event."""
         if self._emitted_initial:
@@ -207,12 +215,12 @@ class HostProgressProjector:
             data = {}
         changed = False
         if kind == "cancelled":
-            changed = self._finish_running("cancelled")
+            changed = finish_running_tasks(self._snapshot, "cancelled")
         elif kind == "error":
             # Named branch failures are not terminal for the workflow. A
             # terminal error leaves no running task behind.
             if data.get("error_code") != "workflow.step_failed":
-                changed = self._finish_running("failed")
+                changed = finish_running_tasks(self._snapshot, "failed")
         elif kind in {"task_request", "task_status_changed"}:
             changed = self._apply_task_progress(kind, data)
         initial = self.initial_event()

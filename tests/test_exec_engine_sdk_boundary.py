@@ -12,8 +12,8 @@ import pytest
 from workflow_engine import A2AStreamEvent
 
 from orchestrate.core.model.psop import PSOP
-from orchestrate.runtime.exec_engine import OrchestrationEngine
 from orchestrate.core.shared_handlers import SharedHandlers
+from orchestrate.runtime.exec_engine import OrchestrationEngine
 
 
 class _EmptyRetrieval:
@@ -189,6 +189,62 @@ async def test_orchestration_reports_terminal_cancellation_without_sdk_metadata(
 
     events = [event async for event in engine.events("diagnose service")]
     assert events[-1]["type"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("terminal", "task_state", "last_status", "final_status"), [
+    ("cancelled", "TASK_STATE_CANCELED", "running", "cancelled"),
+    ("error", "TASK_STATE_FAILED", "running", "failed"),
+    ("error", "TASK_STATE_FAILED", "failed", "failed"),
+])
+async def test_host_snapshot_is_finalized_before_terminal_event(
+    monkeypatch, terminal, task_state, last_status, final_status,
+):
+    snapshot = {
+        "id": "host-workflow",
+        "revision": "host-revision",
+        "steps": [{"name": "s", "subtasks": [
+            {"status": last_status}, {"status": "success"}, {"status": "pending"},
+        ]}],
+    }
+    original = {"type": "psop_update", "data": {"psop": snapshot}}
+    branch_failure = {"type": "step_failed", "data": {"step": "other"}}
+
+    class _HostClient(_PublicWorkflowClient):
+        async def stream_message(self, agent_name, content):
+            for event in (original, branch_failure):
+                yield A2AStreamEvent(
+                    event_type="status_update",
+                    task_state="TASK_STATE_WORKING",
+                    metadata={"__sdk_event__": json.dumps(event)},
+                )
+            yield A2AStreamEvent(
+                event_type="task",
+                task_state=task_state,
+                metadata=({"__sdk_event__": json.dumps({
+                    "type": "error", "data": {"error": "Host execution failed"},
+                })} if terminal == "error" else {}),
+            )
+
+    engine = OrchestrationEngine.__new__(OrchestrationEngine)
+    engine._select_template = False
+    engine.lang = "zh"
+    engine._target_agent = "Host Agent"
+    monkeypatch.setattr(engine, "_get_engine_client", lambda target=None: _HostClient())
+
+    events = [event async for event in engine.events("diagnose service")]
+
+    assert events[1:3] == [original, branch_failure]
+    assert events[-1]["type"] == terminal
+    updates = [event["data"]["psop"] for event in events if event["type"] == "psop_update"]
+    assert len(updates) == (2 if last_status != final_status else 1)
+    assert [task["status"] for task in updates[-1]["steps"][0]["subtasks"]] == [
+        final_status, "success", "pending",
+    ]
+    assert updates[-1]["revision"] == "host-revision"
+    assert updates[0]["steps"][0]["subtasks"][0]["status"] == last_status
+    if last_status != final_status:
+        assert events[-2]["type"] == "psop_update"
 
 
 @pytest.mark.asyncio
