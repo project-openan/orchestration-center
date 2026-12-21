@@ -27,12 +27,12 @@ class _TaskContentClient:
         return MetadataContent(template_uri, prompt, TASK_T_EXTENSION_URI)
 
 
-def _request(step_name: str) -> TaskRequest:
+def _request(step_name: str, agent: str) -> TaskRequest:
     return TaskRequest(
         execution_id="execution-1",
         task_id=f"task-{step_name}",
         input=BusinessInput.from_text("执行专线投诉诊断"),
-        agent_name="agent",
+        agent_name=agent,
         skill="diagnosis",
         instruction="执行专线投诉诊断",
         step_name=step_name,
@@ -42,14 +42,15 @@ def _request(step_name: str) -> TaskRequest:
 def test_task_content_only_city1_requires_negotiation():
     client = _TaskContentClient()
 
-    city1 = task_content(client, _request("diagnosis_city1"))
-    city2 = task_content(client, _request("diagnosis_city2"))
+    city1 = task_content(client, _request("step1", "SPN Domain Agent City1"))
+    city2 = task_content(client, _request("step2", "SPN Domain Agent City2"))
 
     city1_prompt = city1.metadata[TASK_T_EXTENSION_URI]
     city2_prompt = city2.metadata[TASK_T_EXTENSION_URI]
     assert "## 任务对象(Task Object)\n接入端口名称：\n" in city1_prompt
     assert "P781-" not in city1_prompt
-    assert "P882-珠江新城-PTN7900-23-TPA1EG24-11(cvlan=200)" in city2_prompt
+    assert "专线业务名称：客户A粤东-粤西跨城专线" in city2_prompt
+    assert "P882-" not in city2_prompt
     assert city1.metadata["templateUri"] == PRIVATE_LINE_COMPLAINT_URI
     assert city1.extensions == frozenset({TASK_T_EXTENSION_URI})
 

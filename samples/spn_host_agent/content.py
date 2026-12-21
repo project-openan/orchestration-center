@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -132,6 +133,18 @@ def create_a2at_server() -> A2ATServer:
     return A2ATServer(env_path=Path(__file__).resolve().parents[2] / ".env")
 
 
+_CITY_PATTERN = re.compile(r"(?<![a-z0-9])(?:city|地市)[ _-]?([12])(?![a-z0-9])|粤[东西]", re.I)
+
+
+def _complaint_city(request: TaskRequest) -> str | None:
+    """Only the assigned agent identifies the city. A complaint may mention both endpoints."""
+    cities = {
+        match.group(1) or ("1" if match.group() == "粤东" else "2")
+        for match in _CITY_PATTERN.finditer(request.agent_name or "")
+    }
+    return "city" + cities.pop() if len(cities) == 1 else None
+
+
 def complaint_data(request: TaskRequest) -> dict[str, object]:
     if request.input.data is not None:
         if not isinstance(request.input.data, Mapping):
@@ -142,24 +155,20 @@ def complaint_data(request: TaskRequest) -> dict[str, object]:
         'OSS侧事件流水号："event-id-20260511-09013"；'
         '投诉详情："跨城访问响应延迟由12ms升至320ms。"'
     )
-    if request.step_name == "diagnosis_city1":
-        return {
-            "任务对象": "接入端口名称：P781-珠江新城-PTN7900-23-TPA1EG24-17(cvlan=100)",
-            "任务上下文": common_context,
-        }
-    if request.step_name == "diagnosis_city2":
-        return {
-            "任务对象": "接入端口名称：P882-珠江新城-PTN7900-23-TPA1EG24-11(cvlan=200)",
-            "任务上下文": common_context,
-        }
-    raise ValueError(f"No SPN complaint data configured for step {request.step_name}")
+    # The complaint ticket names the service; the city's access port, optical
+    # power and alarms belong to that city's own OMC and are looked up by the
+    # domain agent's tools, never decided here.
+    return {
+        "任务对象": "专线业务名称：客户A粤东-粤西跨城专线",
+        "任务上下文": common_context,
+    }
 
 
 def task_content(client: A2ATClient, request: TaskRequest) -> MessageContent:
     generated = client.generate_task_prompt_from_data_with_schema(
         complaint_data(request), TASK_SCHEMA, PRIVATE_LINE_COMPLAINT_URI
     )
-    if request.step_name == "diagnosis_city1":
+    if _complaint_city(request) == "city1":
         prompt = generated.prompt_text or ""
         start = prompt.find("## 任务对象")
         end = prompt.find("## 任务上下文", start)

@@ -29,7 +29,10 @@ from common.util.json_utils import parse_llm_json_response
 from orchestrate.core.model.psop import PSOP, StepType, Task
 from orchestrate.core.prompts import WORKFLOW_BINDING_RULES, build_psop_generation_prompt
 from orchestrate.core.role_generation import (
-    RoleGenerationError, RoleGenerationServiceError, generation_context, generation_stage,
+    RoleGenerationError,
+    RoleGenerationServiceError,
+    generation_context,
+    generation_stage,
     validate_generated_role_workflow,
 )
 
@@ -43,6 +46,28 @@ _SERVER_WORKFLOW_FIELDS = {
     "catalog_version",
 }
 _SERVER_TASK_IDENTITY_FIELDS = {"binding", "role_version", "binding_group", "task_id"}
+
+
+def _normalize_host_steps(workflow: PSOP) -> None:
+    """Only the declaration and local tasks identify a generated workflow's host."""
+    hosts = {task.agent.strip() for step in workflow.steps if step.type == StepType.SELF_LOOP
+             for task in step.subtasks}
+    declared = (workflow.workflow_host or "").strip()
+    if declared:
+        hosts.add(declared)
+    if len(hosts) > 1:
+        raise WorkflowGeneratorError("SelfLoop tasks must agree with the workflow host")
+    if not hosts:
+        return
+    host = hosts.pop()
+    for step in workflow.steps:
+        if step.type == StepType.SELF_LOOP or not any(t.agent == host for t in step.subtasks):
+            continue
+        if step.type == StepType.ANY_SUCCESS or any(t.agent != host for t in step.subtasks):
+            raise WorkflowGeneratorError(
+                f"Step '{step.name}' must separate host-local work from remote or AnySuccess tasks"
+            )
+        step.type = StepType.SELF_LOOP
 
 
 class PsopGenerator:
@@ -101,7 +126,7 @@ class PsopGenerator:
 
     def _plan_workflow(self, text, cards, context, *, input_heading, input_name, rules):
         capabilities = self._capability_entries(cards, context)
-        references = {}
+        references: dict[tuple[str, str], tuple[str, str, str | None]] = {}
         catalog = []
         for entry in sorted(capabilities, key=lambda item: (item["name"], item["description"])):
             skills = []
@@ -122,6 +147,12 @@ class PsopGenerator:
         if context:
             schema["$defs"][StepType.__name__]["enum"].remove(StepType.SELF_LOOP.value)
             rules += " Role steps use AllSuccess or AnySuccess. SelfLoop is reserved for work performed by the Host."
+        else:
+            rules += (
+                " Use SelfLoop for work performed locally by the workflow host. All SelfLoop"
+                " tasks must belong to the same agent and match workflow_host if declared."
+                " Keep remote tasks separate. Do not infer a host from a task description."
+            )
         prompt = build_psop_generation_prompt(
             text, json.dumps(catalog, ensure_ascii=False), json.dumps(schema),
             input_heading=input_heading, input_name=input_name,
@@ -160,6 +191,8 @@ class PsopGenerator:
                     for task in step.subtasks:
                         task.binding = "role" if context else "instance"
                         task.agent, task.skill, task.role_version = references[task.agent, task.skill]
+                if not context:
+                    _normalize_host_steps(workflow)
                 errors = find_workflow_errors(Workflow.from_dict(workflow.model_dump(mode="json")))
                 if errors:
                     raise WorkflowGeneratorError(f"Invalid workflow graph: {'; '.join(errors[:3])}")

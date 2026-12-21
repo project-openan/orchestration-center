@@ -124,7 +124,7 @@ class NegotiationBaseAgentExecutor(AgentExecutor):
         if isinstance(metadata, dict):
             return dict(metadata)
         try:
-            return MessageToDict(metadata, preserving_proto_field_name=True)
+            return dict(MessageToDict(metadata, preserving_proto_field_name=True))
         except Exception:
             return dict(metadata)
 
@@ -178,7 +178,7 @@ class NegotiationBaseAgentExecutor(AgentExecutor):
 
     def _negotiation_item_description(self, name: str) -> str:
         if name == "任务对象":
-            return "请提供本地市实际接入端口名称"
+            return "请提供被投诉专线的业务名称或接入端口名称"
         return "请提供投诉分类及OSS侧事件流水号"
 
     async def _request_negotiation(
@@ -329,13 +329,17 @@ class NegotiationBaseAgentExecutor(AgentExecutor):
         template_uri = metadata.get(TEMPLATE_URI_METADATA_KEY)
         if template_uri != AUTHORIZATION_POLICY_MANAGEMENT_URI:
             raise ValueError(f"Unsupported Authorization-T template: {template_uri}")
-        await asyncio.to_thread(
+        filled = await asyncio.to_thread(
             self.a2at_server.validate_auth_prompt_and_data_filling,
             prompt,
             AUTHORIZATION_SCHEMA,
             template_uri,
         )
-        self._authorization_policy = str(prompt)
+        data = filled.data
+        policy = data.get("动网操作的授权策略列表") if isinstance(data, dict) else None
+        self._authorization_policy = (
+            policy if isinstance(policy, str) and data.get("授权策略的操作类型") == "新增授权策略" else None
+        )
         logger.info(f"[{self.__class__.__name__}] Authorization-T policy accepted")
         await event_queue.enqueue_event(Task(
             id=context.task_id,
@@ -421,7 +425,7 @@ class NegotiationBaseAgentExecutor(AgentExecutor):
         _, response = self.llm.ask_llm(prompt)
         if not response:
             raise RuntimeError("The simulated business LLM returned no response")
-        return response
+        return str(response)
 
     def push_notification_result(self, result: Mapping[str, Any]) -> None:
         """Broadcast one immutable business result to every active subscription."""

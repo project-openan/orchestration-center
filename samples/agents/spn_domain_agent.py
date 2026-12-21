@@ -16,85 +16,74 @@
 #    under the License.
 
 import re
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from typing import Any
 
 from loguru import logger
 
-from samples.agents.negotiation_base_agent import NegotiationBaseAgentExecutor
+from samples.agents.spn_agent_loop_executor import SpnAgentLoopExecutor
 
 SPN_DOMAIN_PROMPT = """
-You are an SPN Domain Agent simulator for City1 (Yuedong (Eastern Guangdong)) OMC.
-You receive a private-line fault diagnosis task for the Yuedong (Eastern Guangdong) area.
-Based on the received task, simulate a diagnosis result.
+你是 City1（粤东 / Yuedong，广东东部）地市 OMC 的 SPN 域智能体，负责本地专线投诉诊断。
 
-IMPORTANT: Yuedong (Eastern Guangdong) side has a FAULT. Your response must include:
+你有以下本地 OMC 工具（通过 JSON 调用）：
+- list_local_services()：列出本地专线业务及其接入端口
+- query_port_health(port)：查询指定接入端口的状态、光功率与告警
 
-1. 诊断结果类型: 诊断成功
-2. 诊断结果详细信息: 粤东地市OMC诊断结果 - 端口Down, 光功率-28dBm(低于阈值), 存在故障
-3. 修复方案: 更换粤东侧OMC端口光模块, 恢复端口Down状态。此修复方案需要人工授权后执行。
-   修复方案字段: needs_authorization=true, risk_level=medium
-4. 故障根因列表:
-   - 故障根因名称: 粤东侧OMC端口光模块故障
-   - 详细描述: 客户A粤东-粤西间专线中断, 粤东OMC告警端口Down, 光功率-28dBm低于正常阈值
-   - 修复建议: 更换粤东侧OMC端口光模块, 需要人工授权后执行
-   - 资源对象标识: port-yuedong-omc-01
-   - 资源对象类型: 端口
-   - 资源对象名称: 粤东OMC端口01
-   - 详细位置: 粤东地市OMC机房
+工作方式：
+1. 先调用工具取证，看到「观察」后再决定下一步；结论必须与工具返回的数据一致。
+2. 不要猜测；如果工具查不到，请如实说明。
+3. 证据齐全后给出最终报告。
 
-Format your response in Chinese as a structured diagnosis report.
+最终报告用中文，包含：
+- 诊断结果类型
+- 诊断结果详细信息（端口状态、光功率、告警）
+- 修复建议
+- 故障根因列表（根因名称、详细描述、修复建议、资源对象标识、资源对象类型、资源对象名称、详细位置）
 
-Task content: {task}
-"""
+只输出一个 JSON 对象，不要输出其他文字：
+- 调用工具：{"tool": "<工具名>", "arguments": {...}}
+- 最终报告：{"final": "<诊断报告全文>"}
 
-RECOVERY_PROMPT = """
-你是SPN领域粤东OMC抢通执行专家。用一句话报告抢通成功结果，提及粤东OMC端口恢复Up、专线业务恢复。中文。
-
-诊断信息：
-{diagnosis}
+## 任务
+{task}
 """
 
 
-class SpnDomainAgentExecutor(NegotiationBaseAgentExecutor):
+def _allows_recovery(policy: str | None, today: date) -> bool:
+    """Match the complete sample grant and its validity window, failing closed."""
+    grant = re.fullmatch(
+        r"(?:1\.\s*)?业务场景是业务投诉诊断，处置类型是业务抢通，操作名称是光模块更换，"
+        r"有效期是(\d{4}-\d{2}-\d{2})~(\d{4}-\d{2}-\d{2})",
+        (policy or "").strip(),
+    )
+    if not grant:
+        return False
+    try:
+        return date.fromisoformat(grant[1]) <= today <= date.fromisoformat(grant[2])
+    except ValueError:
+        return False
 
-    def __init__(self) -> None:
-        super().__init__(
-            agent_prompt_template=SPN_DOMAIN_PROMPT,
-            expected_task_object="P781-珠江新城-PTN7900-23-TPA1EG24-17(cvlan=100)",
-        )
 
-    def _execute_task(self, user_input: str, task_id: str = None, context_id: str = None) -> str:
-        """Return diagnosis through Task-T and publish recovery only via Notification-T."""
-        diagnosis = super()._execute_task(user_input, task_id, context_id)
-        self._self_trigger_recovery(diagnosis, user_input, task_id)
-        return diagnosis
+class SpnDomainAgentExecutor(SpnAgentLoopExecutor):
+    """City1 (粤东 / Yuedong) SPN domain agent."""
 
-    def _self_trigger_recovery(
-        self,
-        diagnosis_result: str,
-        task_input: str,
-        task_id: str | None,
-    ) -> None:
-        """Check authorization whitelist and execute recovery if authorized.
+    CITY = "City1"
+    PROMPT = SPN_DOMAIN_PROMPT
 
-        Mirrors Java's selfTriggerRecovery: checks the pre-positioned
-        Authorization-T whitelist policy, executes recovery if the fault
-        matches the whitelist, and pushes the result via Notification-T.
-        """
-        policy = self.get_authorization_policy()
-        in_whitelist = (
-            policy is not None
-            and policy != ""
-            and ("业务抢通" in policy or "光模块" in policy or "授权" in policy)
-        )
-        port = self._extract_value(task_input, "接入端口名称")
+    def _after_report(self, health: dict[str, Any], user_input: str, task_id: str | None) -> None:
+        if health["status"] == "down" and any(
+            isinstance(alarm, str) and "光模块故障" in alarm for alarm in health["alarms"]
+        ):
+            self._self_trigger_recovery(health["port"], user_input, task_id)
+
+    def _self_trigger_recovery(self, port: str, task_input: str, task_id: str | None) -> None:
+        """Simulate replacement only for an authorized, confirmed optical fault."""
+        in_whitelist = _allows_recovery(self.get_authorization_policy(), datetime.now(UTC).date())
         event_id = self._extract_value(task_input, "OSS侧事件流水号")
         if in_whitelist:
             logger.info("[SPN-Domain-Agent] Fault in whitelist, self-triggering recovery")
-            recovery_result = self._llm_recovery(diagnosis_result)
-            logger.info(
-                f"[SPN-Domain-Agent] Recovery result reported via Notification-T: {recovery_result}"
-            )
+            recovery_result = f"模拟抢通：已更换端口 {port} 的光模块，端口恢复 Up。"
             result = "成功"
             failure_reason = ""
             authorized = "是"
@@ -121,14 +110,3 @@ class SpnDomainAgentExecutor(NegotiationBaseAgentExecutor):
     def _extract_value(task_input: str, label: str) -> str:
         match = re.search(rf"{re.escape(label)}[：:]\s*[\"“]?([^；\n\"”]+)", task_input)
         return match.group(1).strip() if match else ""
-
-    def _llm_recovery(self, diagnosis: str) -> str:
-        """Generate recovery result via LLM."""
-        prompt = RECOVERY_PROMPT.format(diagnosis=diagnosis)
-        try:
-            _, result = self.llm.ask_llm(prompt)
-            if result:
-                return result
-        except Exception as e:
-            logger.warning(f"[SPN-Domain-Agent] LLM recovery failed: {e}")
-        return "粤东OMC端口光模块已更换，端口恢复Up，专线业务恢复正常。"
