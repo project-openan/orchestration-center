@@ -56,16 +56,10 @@ class AgentLoopResult:
 
 def _parse_action(text: str) -> dict[str, Any] | None:
     """Read the JSON action from one model answer; tolerant of code fences."""
-    if not text:
+    if not isinstance(text, str) or not text:
         return None
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
+    fenced = re.fullmatch(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
     candidate = fenced.group(1) if fenced else text.strip()
-    if not candidate.startswith("{"):
-        start = candidate.find("{")
-        end = candidate.rfind("}")
-        if start < 0 or end <= start:
-            return None
-        candidate = candidate[start:end + 1]
     try:
         parsed = json.loads(candidate)
     except (ValueError, TypeError):
@@ -90,17 +84,20 @@ def run_agent_loop(
     for step in range(max_steps):
         full_prompt = prompt if not transcript else prompt + "\n\n" + "\n".join(transcript)
         _, answer = llm.ask_llm(full_prompt)
-        if not answer:
-            raise RuntimeError("The agent loop model returned no response")
         action = _parse_action(answer)
-        if action is None or "final" in action:
-            report = action.get("final") if action is not None else answer
-            return AgentLoopResult(str(report or "").strip(), tuple(calls))
-        tool_name = action.get("tool")
-        arguments = action.get("arguments") or {}
+        if action and set(action) == {"final"}:
+            report = action["final"]
+            if isinstance(report, str) and report.strip():
+                return AgentLoopResult(report.strip(), tuple(calls))
+        if not action or set(action) - {"tool", "arguments"} or not isinstance(action.get("tool"), str):
+            transcript.append("请仅返回一个有效的工具调用 JSON 对象或非空的 final 字符串报告。")
+            continue
+        tool_name = action["tool"]
+        arguments = action.get("arguments", {})
         if not isinstance(arguments, dict):
-            arguments = {}
-        handler = tools.get(tool_name) if isinstance(tool_name, str) else None
+            transcript.append("工具参数 arguments 必须是 JSON 对象。")
+            continue
+        handler = tools.get(tool_name)
         if handler is None:
             message = f"未知工具：{tool_name!r}。可用工具：{sorted(tools)}"
             logger.warning(f"[AgentLoop] step {step + 1}: {message}")

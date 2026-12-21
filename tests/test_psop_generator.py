@@ -305,7 +305,7 @@ def test_host_owned_step_is_generated_as_self_loop(monkeypatch):
     SelfLoop tasks, so a PSOP generated from intent must not dispatch the
     host's own work to the host agent as a remote AllSuccess step.
     """
-    draft = {"name": "WF", "steps": [
+    draft = {"name": "WF", "workflow_host": "Host Agent", "steps": [
         {"name": "diagnose", "subtasks": [
             {"agent": "catalog", "skill": "s2", "description": "Diagnose the complaint"},
         ], "next": [{"step": "summary", "condition": ""}]},
@@ -315,9 +315,6 @@ def test_host_owned_step_is_generated_as_self_loop(monkeypatch):
     ]}
     model = JsonModel(draft)
     monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
-    monkeypatch.setattr(
-        "orchestrate.core.psop_generator.configured_host_agent_name", lambda: "Host Agent"
-    )
 
     workflow = PsopGenerator().generate_from_intent(
         "Diagnose then summarize", [_card("Worker A"), _host_card()]
@@ -327,10 +324,10 @@ def test_host_owned_step_is_generated_as_self_loop(monkeypatch):
     assert steps["summary"].type == StepType.SELF_LOOP
     assert steps["diagnose"].type == StepType.ALL_SUCCESS
     assert workflow.workflow_host_name() == "Host Agent"
-    assert "Host Agent" in model.prompts[0]
+    assert "SelfLoop" in model.prompts[0]
 
 
-def test_only_steps_entirely_owned_by_the_host_become_self_loop(monkeypatch):
+def test_mixed_host_and_remote_step_requires_replanning(monkeypatch):
     draft = {"name": "WF", "steps": [
         {"name": "mixed", "subtasks": [
             {"agent": "catalog", "skill": "s1", "description": "Aggregate with the host"},
@@ -340,16 +337,32 @@ def test_only_steps_entirely_owned_by_the_host_become_self_loop(monkeypatch):
             {"agent": "catalog", "skill": "s1", "description": "Host handles locally"},
         ], "next": []},
     ]}
-    model = JsonModel(draft)
+    model = JsonModel(draft, draft)
     monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: model)
-    monkeypatch.setattr(
-        "orchestrate.core.psop_generator.configured_host_agent_name", lambda: "Host Agent"
-    )
 
-    workflow = PsopGenerator().generate_from_intent(
-        "Aggregate", [_card("Worker A"), _host_card()]
-    )
+    with pytest.raises(WorkflowGeneratorError, match="separate host-local"):
+        PsopGenerator().generate_from_intent("test", [_card("Worker A"), _host_card()])
 
-    steps = {step.name: step for step in workflow.steps}
-    assert steps["mixed"].type == StepType.ALL_SUCCESS
-    assert steps["local"].type == StepType.SELF_LOOP
+
+def test_conflicting_local_host_is_rejected(monkeypatch):
+    draft = {"name": "WF", "workflow_host": "Worker A", "steps": [
+        {"name": "local", "type": "SelfLoop", "subtasks": [
+            {"agent": "catalog", "skill": "s1", "description": "local"},
+        ], "next": []},
+    ]}
+    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: JsonModel(draft, draft))
+    with pytest.raises(WorkflowGeneratorError, match="must agree"):
+        PsopGenerator().generate_from_intent("test", [_card("Worker A"), _host_card()])
+
+
+@pytest.mark.parametrize("host", [None, "Worker A"])
+def test_default_agent_name_does_not_rewrite_remote_any_success(monkeypatch, host):
+    draft = {"name": "WF", "workflow_host": host, "steps": [
+        {"name": "remote", "type": "AnySuccess", "subtasks": [
+            {"agent": "catalog", "skill": "s1", "description": name} for name in ("one", "two")
+        ], "next": []},
+    ]}
+    monkeypatch.setattr("orchestrate.core.psop_generator.get_llm_instance", lambda: JsonModel(draft))
+    workflow = PsopGenerator().generate_from_intent("test", [_card("Worker A"), _host_card()])
+    assert workflow.steps[0].type == StepType.ANY_SUCCESS
+    assert workflow.workflow_host_name() == host

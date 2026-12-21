@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -132,25 +133,16 @@ def create_a2at_server() -> A2ATServer:
     return A2ATServer(env_path=Path(__file__).resolve().parents[2] / ".env")
 
 
-_CITY_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("city1", ("city1", "city 1", "city-1", "city_1", "地市1", "地市 1", "粤东")),
-    ("city2", ("city2", "city 2", "city-2", "city_2", "地市2", "地市 2", "粤西")),
-)
+_CITY_PATTERN = re.compile(r"(?<![a-z0-9])(?:city|地市)[ _-]?([12])(?![a-z0-9])|粤[东西]", re.I)
 
 
 def _complaint_city(request: TaskRequest) -> str | None:
-    """Resolve which city's complaint this task is for from the task itself.
-
-    The agent that owns the task (SPN Domain Agent City1/2) and the task
-    instruction are the source of truth; the step name is only a fallback,
-    because a PSOP generated from intent may name its steps step1/step2.
-    """
-    for text in (request.agent_name, request.instruction, request.step_name):
-        haystack = (text or "").lower()
-        for city, aliases in _CITY_ALIASES:
-            if any(alias in haystack for alias in aliases):
-                return city
-    return None
+    """Only the assigned agent identifies the city. A complaint may mention both endpoints."""
+    cities = {
+        match.group(1) or ("1" if match.group() == "粤东" else "2")
+        for match in _CITY_PATTERN.finditer(request.agent_name or "")
+    }
+    return "city" + cities.pop() if len(cities) == 1 else None
 
 
 def complaint_data(request: TaskRequest) -> dict[str, object]:

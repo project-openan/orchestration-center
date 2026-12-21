@@ -27,12 +27,12 @@ class _TaskContentClient:
         return MetadataContent(template_uri, prompt, TASK_T_EXTENSION_URI)
 
 
-def _request(step_name: str) -> TaskRequest:
+def _request(step_name: str, agent: str) -> TaskRequest:
     return TaskRequest(
         execution_id="execution-1",
         task_id=f"task-{step_name}",
         input=BusinessInput.from_text("执行专线投诉诊断"),
-        agent_name="agent",
+        agent_name=agent,
         skill="diagnosis",
         instruction="执行专线投诉诊断",
         step_name=step_name,
@@ -42,8 +42,8 @@ def _request(step_name: str) -> TaskRequest:
 def test_task_content_only_city1_requires_negotiation():
     client = _TaskContentClient()
 
-    city1 = task_content(client, _request("diagnosis_city1"))
-    city2 = task_content(client, _request("diagnosis_city2"))
+    city1 = task_content(client, _request("step1", "SPN Domain Agent City1"))
+    city2 = task_content(client, _request("step2", "SPN Domain Agent City2"))
 
     city1_prompt = city1.metadata[TASK_T_EXTENSION_URI]
     city2_prompt = city2.metadata[TASK_T_EXTENSION_URI]

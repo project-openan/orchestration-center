@@ -58,7 +58,7 @@ from workflow_engine import TaskStatus as EngineTaskStatus
 from host_agent.config import HostAgentConfig
 from host_agent.execution import HostExecutionTracker, host_event_state, host_final_state
 from host_agent.runtime import HostAgentExecutor
-from samples.agents.agent_loop import AgentLoopResult
+from samples.agents.agent_loop import AgentLoopResult, ToolCall
 from samples.agents.assurance_agent import AssuranceAgentExecutor
 from samples.agents.energy_saving_agent import EnergySavingAgentExecutor
 from samples.agents.energy_saving_intent_agent import EnergySavingIntentAgentExecutor
@@ -284,7 +284,10 @@ def test_spn_task_returns_diagnosis_without_notification_payload(monkeypatch):
     executor.prompt_template = "任务 {task}"
     executor.llm = None
     executor._tools = lambda: {}
-    executor._loop_runner = lambda *args, **kwargs: AgentLoopResult("diagnosis-only")
+    health = {"port": "P", "status": "down", "alarms": ["光模块故障"], "optical_power_dbm": -28}
+    executor._loop_runner = lambda *args, **kwargs: AgentLoopResult(
+        "diagnosis-only", (ToolCall("query_port_health", {"port": "P"}, health),)
+    )
     published = []
     monkeypatch.setattr(
         executor,
@@ -295,19 +298,20 @@ def test_spn_task_returns_diagnosis_without_notification_payload(monkeypatch):
     result = executor._execute_task("task-input", "task-1", "context-1")
 
     assert result == "diagnosis-only"
-    assert published == [("diagnosis-only", "task-input", "task-1")]
+    assert published == [("P", "task-input", "task-1")]
 
 
 def test_spn_recovery_notification_contains_complete_business_result(monkeypatch):
     executor = SpnDomainAgentExecutor.__new__(SpnDomainAgentExecutor)
-    executor._authorization_policy = "业务抢通 光模块 授权"
-    published = []
-    monkeypatch.setattr(executor, "_llm_recovery", lambda diagnosis: "端口恢复Up")
+    executor._authorization_policy = (
+        "1. 业务场景是业务投诉诊断，处置类型是业务抢通，操作名称是光模块更换，有效期是2000-01-01~2099-01-01"
+    )
+    published: list[dict] = []
     monkeypatch.setattr(executor, "push_notification_result", published.append)
 
     executor._self_trigger_recovery(
-        "diagnosis",
-        "接入端口名称：P781-port；OSS侧事件流水号：event-1；",
+        "P781-port",
+        "OSS侧事件流水号：event-1；",
         "task-1",
     )
 
@@ -528,7 +532,7 @@ class _FakeA2atServer:
 
     def validate_auth_prompt_and_data_filling(self, prompt, schema, template_uri):
         self.calls.append(("validate_auth", template_uri))
-        return SimpleNamespace()
+        return SimpleNamespace(data={"授权策略的操作类型": "新增授权策略", "动网操作的授权策略列表": "validated policy"})
 
     def validate_notification_prompt_and_data_filling(self, prompt, schema, template_uri):
         self.calls.append(("validate_notification", template_uri))
@@ -914,7 +918,7 @@ async def test_authorization_policy_is_accepted_and_stored(monkeypatch):
     await executor.execute(_request_context(metadata=metadata), queue)
 
     assert queue.events[0].status.state == TaskState.TASK_STATE_COMPLETED
-    assert executor.get_authorization_policy() == "授权策略: 业务抢通 光模块"
+    assert executor.get_authorization_policy() == "validated policy"
     assert ("validate_auth", AUTHORIZATION_POLICY_MANAGEMENT_URI) in server.calls
 
 
@@ -1071,7 +1075,6 @@ async def test_ran_agent_requests_sla_negotiation_for_conflict_intents(monkeypat
         "samples.agents.negotiation_base_agent.create_a2at_server", lambda: server
     )
     executor = RanAgentExecutor()
-    queue = _EventQueue()
 
     task = await executor._handle_task(
         _request_context(user_input=intent, metadata={}), {}

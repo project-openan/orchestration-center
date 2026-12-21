@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from samples.agents.agent_loop import run_agent_loop
+from samples.agents.agent_loop import AgentLoopResult, ToolCall, run_agent_loop
 from samples.agents.spn_domain_agent import SpnDomainAgentExecutor
 from samples.agents.spn_domain_agent_city2 import SpnDomainAgentCity2Executor
 from samples.agents.spn_oms_data import (
@@ -131,10 +131,9 @@ def test_city1_domain_agent_diagnoses_from_tool_evidence(monkeypatch):
 
     assert report.startswith("诊断结果：")
     assert len(published) == 1
-    diagnosis, task_input, task_id = published[0]
-    assert diagnosis == report
-    # the access port came from the OMS tools, not from the caller's task text
-    assert "接入端口名称：P781-珠江新城-PTN7900-23-TPA1EG24-17" in task_input
+    port, task_input, task_id = published[0]
+    assert port == "P781-珠江新城-PTN7900-23-TPA1EG24-17"
+    assert "接入端口名称" not in task_input
     assert task_id == "task-1"
     assert "City1" in llm.prompts[0]
 
@@ -159,7 +158,8 @@ def test_city2_domain_agent_uses_its_own_oms_tools(monkeypatch):
 def test_spn_agent_executor_accepts_injected_tools_and_loop_runner(monkeypatch):
     _fake_agent_runtime(monkeypatch, [])
     seen = {}
-    loop_result = SimpleNamespace(report="injected report", tool_calls=())
+    health = {"port": "P", "status": "up", "alarms": [], "optical_power_dbm": -18}
+    loop_result = AgentLoopResult("injected report", (ToolCall("query_port_health", {"port": "P"}, health),))
 
     def runner(llm, prompt, tools):
         seen["prompt"] = prompt
@@ -174,3 +174,45 @@ def test_spn_agent_executor_accepts_injected_tools_and_loop_runner(monkeypatch):
     assert executor._execute_task("任务文本") == "injected report"
     assert set(seen["tools"]) == {"ping"}
     assert "任务文本" in seen["prompt"]
+
+
+def test_invalid_actions_are_retried_with_a_limit():
+    invalid = ['{"tool":broken', '{"final":123}', '{"final":"ok","tool":"query_port_health"}']
+    assert run_agent_loop(_ScriptedLlm(invalid + ['{"final":"valid"}']), "p", {}).report == "valid"
+    with pytest.raises(RuntimeError, match="max_steps"):
+        run_agent_loop(_ScriptedLlm(invalid), "p", {}, max_steps=3)
+
+
+def test_report_without_health_evidence_cannot_trigger_recovery(monkeypatch):
+    _fake_agent_runtime(monkeypatch, ['{"final":"unverified"}'])
+    agent = SpnDomainAgentExecutor()
+    monkeypatch.setattr(agent, "_self_trigger_recovery", lambda *_: pytest.fail("unexpected recovery"))
+    with pytest.raises(RuntimeError, match="evidence"):
+        agent._execute_task("diagnose")
+
+
+@pytest.mark.parametrize("name", ["City10", "City1 / City2", "remote"])
+def test_city_is_not_inferred_from_partial_or_ambiguous_names(name):
+    from samples.spn_host_agent.content import _complaint_city
+    request = SimpleNamespace(agent_name=name, instruction="粤东-粤西", step_name="diagnosis_city1")
+    assert _complaint_city(request) is None
+
+@pytest.mark.parametrize("status,alarms", [("up", []), ("down", ["unrelated alarm"])])
+def test_non_matching_health_never_triggers_recovery(monkeypatch, status, alarms):
+    _fake_agent_runtime(monkeypatch, [])
+    agent = SpnDomainAgentExecutor()
+    monkeypatch.setattr(agent, "_self_trigger_recovery", lambda *_: pytest.fail("unexpected recovery"))
+    agent._after_report({"port": "P", "status": status, "alarms": alarms}, "complaint", "task")
+
+
+@pytest.mark.parametrize("policy", [None, "未授权光模块更换", "禁止业务抢通", "授权",
+    "业务场景是业务投诉诊断，处置类型是业务抢通，操作名称是光模块更换，有效期是2020-01-01~2021-01-01"])
+def test_missing_or_expired_grant_is_not_authorization(monkeypatch, policy):
+    _fake_agent_runtime(monkeypatch, [])
+    agent = SpnDomainAgentExecutor()
+    agent._authorization_policy = policy
+    results: list[dict] = []
+    monkeypatch.setattr(agent, "push_notification_result", results.append)
+    agent._self_trigger_recovery("P", "complaint", "task")
+    assert results[0]["是否已授权OMC自动抢通"] == "否"
+    assert results[0]["业务抢通方案执行结果"] == "失败"
