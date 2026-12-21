@@ -201,3 +201,15 @@ def test_host_agent_runtime_contains_no_demo_credentials():
     )
 
     assert "Admin@123" not in text
+
+
+def test_server_and_container_do_not_load_sample_resources():
+    import re
+
+    sources = [ROOT / "Dockerfile"]
+    for package in ("orchestrate", "host_agent", "database", "common"):
+        sources.extend((ROOT / package).rglob("*.py"))
+    assert not [
+        str(path.relative_to(ROOT)) for path in sources
+        if re.search(r"""(?:from |import |["'/ ])samples(?:[./"']|$)""", path.read_text(encoding="utf-8"))
+    ]

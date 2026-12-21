@@ -27,10 +27,8 @@ def test_fresh_service_login_cookie_and_workflow_crud(protocol, client_verify, p
             target = workspace / path.relative_to(ROOT)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
-    template_source = ROOT / "samples/workflow_templates"
-    if not template_source.exists():  # Also exercise pre-fix source snapshots.
-        template_source = ROOT / "data/workflow_templates"
-    shutil.copytree(template_source, workspace / "samples/workflow_templates")
+    shutil.copytree(ROOT / "resources", workspace / "resources")
+    assert not (workspace / "samples").exists()
     conf_dir = workspace / "etc/conf"
     conf_dir.mkdir(parents=True)
     shutil.copyfile(ROOT / "etc/conf/server.conf.example", conf_dir / "server.conf")

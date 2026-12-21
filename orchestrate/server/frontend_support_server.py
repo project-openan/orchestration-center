@@ -23,7 +23,7 @@ import pathlib
 import time
 import uuid
 from functools import partial
-from typing import Optional, List, Any, Dict, Literal
+from typing import Optional, List, Any, Literal
 
 import anyio
 import httpx
@@ -36,7 +36,7 @@ from orchestrate.server.execution_observation_api import (
     router as observation_router,
 )
 from fastapi import FastAPI, APIRouter, UploadFile, File, HTTPException, Request, Depends, Query
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from google.protobuf.json_format import Parse, MessageToDict
@@ -52,7 +52,7 @@ from common.config import (
     FLOW_CTL_PARALLEL_AGENT_CARDS, FLOW_CTL_PARALLEL_DELETE_PSOP,
     FLOW_CTL_PARALLEL_SAVE_PSOP, FLOW_CTL_PARALLEL_ONE_PSOP,
     FLOW_CTL_PARALLEL_ALL_PSOPS, FLOW_CTL_PARALLEL_PLAN, FLOW_CTL_PARALLEL_PARSE_PDF,
-    FLOW_CTL_START_PROCESS_STREAM, FLOW_CTL_PARALLEL_START_PROCESS_STREAM,
+    FLOW_CTL_PARALLEL_START_PROCESS_STREAM,
 )
 from orchestrate.handlers.dispatch import get_storage_handler
 from common.custom.interface_type import InterfaceType
@@ -1269,7 +1269,7 @@ async def delete_agent_card(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 # Bundled, read-only resources must not be hidden by the runtime data volume.
-_templates_dir = pathlib.Path(__file__).resolve().parent.parent.parent / "samples" / "workflow_templates"
+_templates_dir = pathlib.Path(__file__).resolve().parent.parent.parent / "resources" / "workflow_templates"
 
 @router.get("/templates")
 async def list_templates(

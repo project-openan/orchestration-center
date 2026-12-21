@@ -128,7 +128,7 @@ sequenceDiagram
 | **双 API 层** | 内部 API（`/rest/v1/orchestrate/*`）供前端调用 + 对外 API（`/api/v1/*`）供第三方集成 |
 | **SSE 流式推送** | 推送执行阶段、SDK 任务/步骤/Agent 事件及 complete/error/cancelled 结果；详见 API 事件契约 |
 | **可插拔存储** | 文件 JSON、PostgreSQL 或 MySQL 持久化，通过 HandlerRegistry 切换 |
-| **模板市场** | 内置跨城市 SPN 诊断模板；可在 samples/workflow_templates/ 中补充已审核模板 |
+| **模板市场** | 内置跨城市 SPN 诊断模板；可在 resources/workflow_templates/ 中补充已审核模板 |
 | **示例 Agent** | 3 个示例 A2A Agent（Host Agent + 两个 SPN 域 Agent），用于测试和演示 |
 
 MySQL 配置、存储边界与容器启动步骤见 [MySQL 持久化配置](docs/zh/MySQL持久化配置.md)。

@@ -30,9 +30,9 @@ Host 在创建业务传输前先执行部署准入（`role_execution_admitted`�
 
 ## 镜像与挂载
 
-公共工作流模板是只读发布资源，位于 `samples/workflow_templates/`，由镜像白名单明确打包；`/templates` 及导入接口从该目录读取，不依赖运行态 `data/`，因此挂载空数据卷也可以使用。旧版本的公共 `data/workflow_templates/` 随源码升级迁移到新目录；不会自动移动或删除部署现场的文件。若曾自行扩展旧目录模板，需要人工审查并迁入发布资源目录、重建镜像，不能期待旧数据卷覆盖内置模板。
+公共工作流模板是只读发布资源，位于 `resources/workflow_templates/`，由镜像白名单明确打包；`/templates` 及导入接口从该目录读取，不依赖运行态 `data/`，因此挂载空数据卷也可以使用。旧版本的公共 `data/workflow_templates/` 随源码升级迁移到新目录；不会自动移动或删除部署现场的文件。若曾自行扩展旧目录模板，需要人工审查并迁入发布资源目录、重建镜像，不能期待旧数据卷覆盖内置模板。
 
-`persistence_mode=mysql|postgresql` 同时承载 PSOP、执行记录、用户、PreFlow、方案包解析记录与工作流关联、沙箱报告/Stub 模板、持久任务与事件；内置模板仍是 `samples/workflow_templates/` 中的只读发布资源，原始 PDF 仍为临时解析输入。容器部署仍须持久化 `/opt/orchestration-center/data`（文件模式数据与执行观察 SQLite 等）和 `/opt/orchestration-center/log`；SQL 模式下 PreFlow、沙箱和方案包记录迁入所选数据库，具体边界与迁移步骤见[存储与多实例部署](zh/存储与多实例部署.md)。Helm 的持久卷及升级迁移约定见打包仓库部署文档。
+`persistence_mode=mysql|postgresql` 同时承载 PSOP、执行记录、用户、PreFlow、方案包解析记录与工作流关联、沙箱报告/Stub 模板、持久任务与事件；内置模板仍是 `resources/workflow_templates/` 中的只读发布资源，原始 PDF 仍为临时解析输入。容器部署仍须持久化 `/opt/orchestration-center/data`（文件模式数据与执行观察 SQLite 等）和 `/opt/orchestration-center/log`；SQL 模式下 PreFlow、沙箱和方案包记录迁入所选数据库，具体边界与迁移步骤见[存储与多实例部署](zh/存储与多实例部署.md)。Helm 的持久卷及升级迁移约定见打包仓库部署文档。
 
 模型使用完整 etc/config/models.yaml，api_key_env/auth.*_env 引用 .env 或 Secret。LLM_CONFIG_FILE 可选择其他挂载；挂载优先于 chat-only 的环境生成，显式选择不存在的文件会拒绝。Compose 使用长格式 bind 并禁止自动创建缺失的模型/凭据文件为目录。
 
