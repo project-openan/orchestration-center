@@ -132,19 +132,19 @@ def test_vision_parse_rejects_flow_sections_beyond_the_image_budget(tmp_path):
         parse_visual_chapter(source)
 
 
-def test_vision_parse_rejects_documents_over_the_text_budget(tmp_path):
+def test_vision_parse_rejects_documents_over_the_text_budget(tmp_path, monkeypatch):
     source = tmp_path / "spg.pdf"
     with fitz.open() as pdf:
-        page = pdf.new_page()
-        # Tiny font keeps the lines inside the page box while the extracted
-        # document text crosses the 240k character budget.
-        for line in range(40):
-            page.insert_text((2, 2 + line * 1.2), "word " * 2000, fontsize=0.5)
+        pdf.new_page().insert_text((30, 30), "The document text exceeds the configured budget.")
         pdf.set_toc([[1, "5. Interaction Flow", 1]])
         pdf.save(source)
+    monkeypatch.setattr("orchestrate.solution_package.vision_generation.MAX_TEXT_CHARS", 20)
+    model = Mock()
+    model.ask_with_images.return_value = "", "# Unexpected model output"
 
     with pytest.raises(PDFParsingError, match="text budget"):
-        parse_visual_chapter(source)
+        parse_visual_chapter(source, llm=model)
+    model.ask_with_images.assert_not_called()
 
 
 def test_vision_parse_wraps_unreadable_files(tmp_path):
