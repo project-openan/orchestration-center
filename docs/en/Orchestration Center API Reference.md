@@ -633,7 +633,7 @@ Execution endpoints return `text/event-stream`. Parse JSON from `data:` frames; 
 | Event family | Meaning and consumer guidance |
 | --- | --- |
 | `start` | Search/load/dispatch phase; may occur multiple times. Inspect `data.phase` when present. |
-| `psop_update` | Workflow snapshot in `data.psop`; tolerate object or serialized JSON. |
+| `psop_update` | Workflow snapshot in `data.psop`; tolerate object or serialized JSON. Tasks are identified by step name and subtask index. The center marks a task `running` before forwarding `task_request`, then applies `task_status_changed`. Workflow cancellation marks only running tasks `cancelled`. |
 | SDK events | Task, step, agent, routing, negotiation, notification and authorization events are passed through; the set is not a closed list of eleven events. Ignore/log unknown types safely. |
 | `step_failed` | Only the step named by `data.step` has failed. Keep consuming sibling results until the execution outcome arrives. |
 | `complete`, `error`, `cancelled` | Execution outcomes. Cancellation is not successful completion. Error text may be in data or top-level message. |

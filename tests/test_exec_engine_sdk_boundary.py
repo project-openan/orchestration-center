@@ -458,6 +458,7 @@ async def test_dispatch_guard_freezes_the_outbound_envelope(monkeypatch):
     events = [event async for event in engine.events(
         "diagnose", psop=psop, dispatch_guard=guard)]
 
+    assert events[0]["type"] == "start"
     guard.assert_awaited_once()
     envelope = guard.await_args.args[0]
     assert envelope["target_agent"] == "Host Agent"
@@ -565,4 +566,29 @@ def test_psop_update_shaping_applies_known_and_unknown_statuses():
         {"type": "task_status_changed", "data": {"step": "s1", "subtask_index": 0, "status": "bogus"}},
         psop,
     ))
-    assert psop.steps[0].subtasks[0].status.value == "pending"
+    assert unknown and [e["type"] for e in unknown] == ["task_status_changed"]
+    assert psop.steps[0].subtasks[0].status.value == "running"
+
+
+def test_parallel_task_projection_keeps_siblings_isolated():
+    engine = OrchestrationEngine.__new__(OrchestrationEngine)
+    task = dict(agent="same", description="check", skill="check")
+    psop = PSOP(name="parallel", steps=[dict(name="s", subtasks=[task, task])])
+
+    def project(kind, index, **extra):
+        event = dict(type=kind, data=dict(step="s", subtask_index=index, **extra))
+        events = list(engine._shape_psop_update(event, psop))
+        assert events[-1] == event
+        return events
+
+    for bad in (-1, True, "0", 2):
+        assert len(project("task_request", bad)) == 1
+    start = project("task_request", 1, taskId="java")
+    assert len(start) == 2
+    project("task_request", 0, task_id="python")
+    project("task_status_changed", 1, status="CANCELLED")
+    assert [t.status.value for t in psop.steps[0].subtasks] == ["running", "cancelled"]
+    assert start[0]["data"]["psop"]["steps"][0]["subtasks"][0]["status"] == "pending"
+    cancelled = list(engine._shape_psop_update({"type": "cancelled", "data": {}}, psop))
+    assert [e["type"] for e in cancelled] == ["psop_update", "cancelled"]
+    assert [task.status.value for task in psop.steps[0].subtasks] == ["cancelled", "cancelled"]

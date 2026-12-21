@@ -25,6 +25,7 @@ vi.mock('@xyflow/react', async importOriginal => ({
     ...await importOriginal(), ReactFlowProvider: ({ children }) => children,
     ReactFlow: props => { capture.flow = props; return <div>{props.children}</div>; },
     Controls: () => null, Background: () => null, useReactFlow: () => capture.api,
+    useUpdateNodeInternals: () => vi.fn(),
 }));
 
 const catalog = { catalog_version: 'current-v1', roles: [

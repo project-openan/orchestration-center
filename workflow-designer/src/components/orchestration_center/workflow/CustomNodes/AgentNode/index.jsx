@@ -122,6 +122,7 @@ const AgentNode = ({ data, selected }) => {
         const normalized = (s || '').toLowerCase();
         if (normalized === 'running' || normalized === 'executing' || normalized === 'current') return 'bg-blue-500';
         if (normalized === 'success' || normalized === 'completed' || normalized === 'executed') return 'bg-emerald-500';
+        if (normalized === 'cancelled' || normalized === 'canceled') return 'bg-amber-500';
         if (normalized === 'failed' || normalized === 'error') return 'bg-rose-500';
         return isDark ? 'bg-zinc-700' : 'bg-slate-200';
     };
@@ -130,6 +131,7 @@ const AgentNode = ({ data, selected }) => {
         <div
             className={`
                 touch-none relative min-w-[200px] max-w-[400px] rounded-xl border transition-all duration-500
+                ${status === 'running' ? 'ring-2 ring-blue-500' : ''}
                 ${theme.bg} ${theme.border} ${theme.shadow} ${theme.textMain}
                 ${data.executionError || data.roleReferenceInvalid ? 'ring-2 ring-red-500' : ''}
                 backdrop-blur-sm overflow-hidden

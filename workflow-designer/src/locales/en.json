@@ -403,6 +403,7 @@
             "status_success": "Success",
             "status_running": "Running",
             "status_failed": "Failed",
+            "status_cancelled": "Cancelled",
             "status_pending": "Pending",
             "resizeHint": "Drag to resize · double-click to reset",
             "agentSection": "Agent",

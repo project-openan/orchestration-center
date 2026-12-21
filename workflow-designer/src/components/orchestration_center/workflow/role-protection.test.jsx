@@ -7,6 +7,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const capture = vi.hoisted(() => ({ flow: null, toolbar: null, panel: null,
+    measure: vi.fn(),
     flowApi: { screenToFlowPosition: vi.fn(point => point), fitView: vi.fn(), setCenter: vi.fn(), getNode: vi.fn() },
 }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: key => key }) }));
@@ -19,6 +20,7 @@ vi.mock('@xyflow/react', async importOriginal => ({
     ReactFlow: props => { capture.flow = props; return <div>{props.children}</div>; },
     Controls: () => null, Background: () => null,
     useReactFlow: () => capture.flowApi,
+    useUpdateNodeInternals: () => capture.measure,
 }));
 vi.mock('./toolbar/index.jsx', () => ({ default: props => { capture.toolbar = props; return null; } }));
 vi.mock('./property_panel/index.jsx', () => ({ default: props => {
@@ -155,4 +157,17 @@ describe('role and mixed canvas protection', () => {
         expect(capture.flow.nodes.every(node => !node.selected)).toBe(true);
         expect(capture.flow.edges.every(edge => !edge.selected)).toBe(true);
     });
+});
+
+it('remeasures connection handles on new snapshots and animates only incoming running edges', async () => {
+    for (const status of ['pending', 'running', 'success']) {
+        const design = template('instance');
+        design.steps[0].subtasks[0].status = status;
+        const { nodes, edges } = transformWorkflowToReactFlow(design);
+        capture.measure.mockClear();
+        await act(async () => root.render(<UnifiedWorkflow mode="view" nodes={nodes} edges={edges} />));
+        expect(capture.flow.edges.filter(edge => edge.animated).map(edge => edge.target))
+            .toEqual(status === 'running' ? ['role-step'] : []);
+        expect(capture.measure).toHaveBeenCalledWith(nodes.map(node => node.id));
+    }
 });
