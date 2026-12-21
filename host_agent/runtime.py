@@ -20,11 +20,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import re
 import os
+import re
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from copy import deepcopy
 from typing import Any
@@ -34,6 +34,7 @@ from a2a.server.events import EventQueue
 from a2a.types import (
     Message,
     Part,
+    Role,
     Task,
     TaskState,
     TaskStatus,
@@ -55,6 +56,8 @@ from host_agent.adapters import (
     EngineClientFactory,
     RegistryAgentCardProvider,
 )
+from host_agent.config import ControlPointContext, HostAgentConfig, RoleExecutionContext
+from host_agent.dispatch_auth import DISPATCH_KEYS, PROOF_KEY, DispatchValidationError, verify_dispatch
 from host_agent.dispatch_proof import (
     CLOCK_SKEW_SECONDS,
     MAX_AGE_SECONDS,
@@ -62,8 +65,6 @@ from host_agent.dispatch_proof import (
     claim_execution,
     verified_center_dispatch_id,
 )
-from host_agent.config import ControlPointContext, HostAgentConfig, RoleExecutionContext
-from host_agent.dispatch_auth import DISPATCH_KEYS, PROOF_KEY, DispatchValidationError, verify_dispatch
 from host_agent.execution import (
     HostExecutionTracker,
     host_event_state,
@@ -71,6 +72,7 @@ from host_agent.execution import (
     normalize_host_event,
 )
 from host_agent.i18n import event_summary
+from host_agent.progress import HostProgressProjector
 from host_agent.role_dispatch import (
     RoleDispatchEngineClient,
     ValidatingAuthProvider,
@@ -80,6 +82,12 @@ from host_agent.role_execution import RoleExecutionBridge
 from host_agent.role_snapshot import read_role_snapshot, validated_agent_cards
 from host_agent.utils import detect_language
 from host_agent.workflow_repository import OrchestrationWorkflowRepository, declared_host
+
+
+def _host_projects_progress(metadata: Mapping[str, Any], role_dispatch: bool) -> bool:
+    """The Host publishes snapshots only when the center supplied none."""
+    return (not role_dispatch and "__orch_psop__" not in metadata
+            and "__orch_psop_id__" not in metadata)
 
 
 class HostAgentEventCallback(EventCallback):
@@ -92,7 +100,7 @@ class HostAgentEventCallback(EventCallback):
     def on_event(self, event_type: str, data: dict[str, Any]):
         now = time.time()
         if event_type == EventType.STEP_START:
-            step_name = data.get("step")
+            step_name = str(data.get("step", ""))
             self._step_start_times[step_name] = now
             logger.info(f"[Timing] Step '{step_name}' started")
         elif event_type == EventType.TASK_REQUEST:
@@ -106,7 +114,7 @@ class HostAgentEventCallback(EventCallback):
             elapsed = now - self._task_start_times.get(agent, now)
             logger.info(f"[Timing] Task response from '{agent}' (step={step}): {elapsed:.2f}s")
         elif event_type == EventType.STEP_COMPLETE:
-            step_name = data.get("step")
+            step_name = str(data.get("step", ""))
             elapsed = now - self._step_start_times.get(step_name, now)
             logger.info(f"[Timing] Step '{step_name}' completed: {elapsed:.2f}s")
 
@@ -147,7 +155,7 @@ class HostAgentExecutor(AgentExecutor):
         self._extension_lifecycle = extension_lifecycle
         self._control_point_factory = control_point_factory
         self._execution_reporter = execution_reporter
-        self._seen_center_dispatches = OrderedDict()
+        self._seen_center_dispatches: OrderedDict[str, float] = OrderedDict()
         self._credentials_config = credentials_config
         self._auth_provider = auth_provider
         self._workflow_repository = workflow_repository or OrchestrationWorkflowRepository(
@@ -233,7 +241,7 @@ class HostAgentExecutor(AgentExecutor):
 
         terminal_event: dict | None = None
         event_count = 0
-        self._execution_tracker.begin(context.task_id)
+        self._execution_tracker.begin(task_id)
         await event_queue.enqueue_event(Task(
             id=context.task_id,
             context_id=context.context_id,
@@ -348,6 +356,11 @@ class HostAgentExecutor(AgentExecutor):
                 role_execution=role_context,
             ))
             event_tracker = HostAgentEventCallback()
+            progress_projector = None
+            if _host_projects_progress(metadata, role_dispatch):
+                # Raw-intent dispatch: the center sent no snapshot, so the
+                # Host publishes the one it resolved for its own canvas.
+                progress_projector = HostProgressProjector(model)
             report_options = {}
             if self._execution_reporter is not None and center_record_id is None:
                 report_options["reporter"] = self._execution_reporter
@@ -357,8 +370,20 @@ class HostAgentExecutor(AgentExecutor):
             def on_event(event):
                 if role_bridge is not None:
                     role_bridge.observe(event)
-                return event_tracker.transform(event)
+                transformed = event_tracker.transform(event)
+                if progress_projector is not None:
+                    update = progress_projector.observe(event)
+                    if update is not None:
+                        return [update, transformed]
+                return transformed
 
+            if progress_projector is not None:
+                # Publish the first frame before the SDK runs: a failure before
+                # the first SDK event must not leave a canvas on its loader.
+                initial = progress_projector.initial_event()
+                if initial is not None:
+                    await event_queue.enqueue_event(
+                        self._event_to_task_update(initial, context, lang))
             execution_started = time.time()
             async for event in execute_psop(
                 psop=Workflow.from_dict(workflow) if role_snapshot is not None else workflow,
@@ -409,14 +434,15 @@ class HostAgentExecutor(AgentExecutor):
             logger.error(f"[HostAgent] Failed: {exc}", exc_info=True)
             await event_queue.enqueue_event(self._error_task(context, str(exc), lang))
         finally:
-            self._execution_tracker.end(context.task_id)
+            self._execution_tracker.end(task_id)
             if engine_client is not None:
                 with suppress(Exception):
                     await engine_client.close()
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
-        logger.info(f"[HostAgent] Task cancelled: task_id={context.task_id}")
-        self._execution_tracker.cancel(context.task_id)
+        task_id = context.task_id or "N/A"
+        logger.info(f"[HostAgent] Task cancelled: task_id={task_id}")
+        self._execution_tracker.cancel(task_id)
         await event_queue.enqueue_event(Task(
             id=context.task_id,
             context_id=context.context_id,
@@ -535,7 +561,7 @@ class HostAgentExecutor(AgentExecutor):
             status=TaskStatus(
                 state=host_event_state(event_type),
                 message=Message(
-                    role=2,
+                    role=Role.ROLE_AGENT,
                     parts=[Part(text=event_summary(event_type, data, lang))],
                 ),
             ),
@@ -557,7 +583,7 @@ class HostAgentExecutor(AgentExecutor):
             context_id=context.context_id,
             status=TaskStatus(
                 state=TaskState.TASK_STATE_FAILED,
-                message=Message(role=2, parts=[Part(text=event_summary("error", data, lang))]),
+                message=Message(role=Role.ROLE_AGENT, parts=[Part(text=event_summary("error", data, lang))]),
             ),
             metadata={"__sdk_event__": json.dumps(
                 {"type": "error", "data": data},

@@ -15,24 +15,25 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
-from collections import OrderedDict
 import json
+from collections import OrderedDict
 from string import Formatter
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
-import pytest
 import httpx
+import pytest
 from a2a.types import AgentCapabilities, AgentCard, AgentInterface, TaskState
-from workflow_engine import MessageContent, StubWorkflowEngineClient
+from workflow_engine import MessageContent, StepType, StubWorkflowEngineClient, Task
 
 from host_agent import i18n
 from host_agent.adapters import DefaultEngineClientFactory, RegistryAgentCardProvider
 from host_agent.center_dispatch import KEY_ENV, write_center_dispatch_proof
 from host_agent.config import HostAgentConfig
 from host_agent.execution import HostExecutionTracker
-from host_agent.runtime import HostAgentExecutor
+from host_agent.progress import HostProgressProjector
+from host_agent.runtime import HostAgentExecutor, _host_projects_progress
 
 
 def test_event_translations_have_matching_keys_and_parameters():
@@ -821,3 +822,278 @@ async def test_loaded_revision_mismatch_is_rejected():
         await executor._resolve_workflow(context, "run workflow")
     executor._workflow_repository.get.assert_awaited_once_with(
         "wf-explicit", revision="a" * 64)
+
+
+@pytest.mark.asyncio
+async def test_host_resolved_dispatch_emits_psop_progress_snapshots(monkeypatch):
+    """A raw-intent dispatch gets live snapshots from the Host that resolved the PSOP."""
+    executor = _executor()
+    queue = _EventQueue()
+    workflow = _workflow()
+    workflow.steps[0].step_type = StepType.ANY_SUCCESS
+    workflow.steps[0].subtasks.append(Task(agent="second-agent", description="Run second stub task"))
+    raw_events = [
+        {"type": "start", "data": {"workflow": "baseline workflow", "steps": 1, "execution_id": "exec-1"}},
+        {"type": "task_request", "data": {"step": "step_1", "subtask_index": 0, "agent": "stub-agent"}},
+        {"type": "task_status_changed", "data": {"step": "step_1", "subtask_index": 0, "status": "success"}},
+        {"type": "task_request", "data": {"step": "step_1", "subtask_index": 1, "agent": "second-agent"}},
+        {"type": "task_status_changed", "data": {"step": "step_1", "subtask_index": 1, "status": "cancelled"}},
+        {"type": "complete", "data": {}},
+    ]
+
+    async def run_sdk(**kwargs):
+        transform = kwargs["on_event"]
+        for event in raw_events:
+            transformed = transform(event)
+            for item in transformed if isinstance(transformed, list) else [transformed]:
+                yield item
+
+    async def load_cards():
+        return [SimpleNamespace(name="stub-agent"), SimpleNamespace(name="second-agent")]
+
+    executor._workflow_repository.find.return_value = workflow
+    executor._engine_client_factory = SimpleNamespace(create=lambda _: StubWorkflowEngineClient())
+    executor._control_point_factory = lambda _: None
+    monkeypatch.setattr(executor, "_process_intent", AsyncMock(side_effect=lambda intent: intent))
+    monkeypatch.setattr(executor, "_load_agent_cards", load_cards)
+    monkeypatch.setattr("host_agent.runtime.execute_psop", run_sdk)
+
+    await executor.execute(_context(), queue)
+
+    sdk_events = [
+        json.loads(event.metadata["__sdk_event__"])
+        for event in queue.events if "__sdk_event__" in event.metadata
+    ]
+    assert [event["type"] for event in sdk_events] == [
+        "psop_update", "start",
+        "psop_update", "task_request",
+        "psop_update", "task_status_changed",
+        "psop_update", "task_request",
+        "psop_update", "task_status_changed",
+        "complete",
+    ]
+    updates = [event["data"]["psop"] for event in sdk_events if event["type"] == "psop_update"]
+    assert [
+        [task["status"] for task in update["steps"][0]["subtasks"]]
+        for update in updates
+    ] == [
+        ["pending", "pending"],
+        ["running", "pending"],
+        ["success", "pending"],
+        ["success", "running"],
+        ["success", "cancelled"],
+    ]
+    initial = updates[0]
+    assert initial["id"] == "wf-1"
+    assert initial["name"] == "baseline workflow"
+    assert initial["steps"][0]["type"] == "AnySuccess"
+    assert initial["steps"][0]["next"] == [{"step": "endNode", "condition": ""}]
+    assert initial["steps"][0]["subtasks"][0] == {
+        "agent": "stub-agent", "skill": "", "description": "Run stub task", "status": "pending",
+    }
+
+
+@pytest.mark.asyncio
+async def test_center_supplied_snapshot_is_not_projected_twice_by_the_host(monkeypatch):
+    executor = _executor()
+    queue = _EventQueue()
+    raw_events = [
+        {"type": "start", "data": {"workflow": "baseline workflow", "steps": 1, "execution_id": "exec-1"}},
+        {"type": "task_request", "data": {"step": "step_1", "subtask_index": 0, "agent": "stub-agent"}},
+        {"type": "complete", "data": {}},
+    ]
+
+    async def run_sdk(**kwargs):
+        transform = kwargs["on_event"]
+        for event in raw_events:
+            transformed = transform(event)
+            for item in transformed if isinstance(transformed, list) else [transformed]:
+                yield item
+
+    executor._engine_client_factory = SimpleNamespace(create=lambda _: StubWorkflowEngineClient())
+    executor._control_point_factory = lambda _: None
+    monkeypatch.setattr(executor, "_load_agent_cards", AsyncMock(return_value=[SimpleNamespace(name="stub-agent")]))
+    monkeypatch.setattr("host_agent.runtime.execute_psop", run_sdk)
+
+    await executor.execute(_context_snapshot(), queue)
+
+    sdk_events = [
+        json.loads(event.metadata["__sdk_event__"])
+        for event in queue.events if "__sdk_event__" in event.metadata
+    ]
+    assert [event["type"] for event in sdk_events] == ["start", "task_request", "complete"]
+
+
+def test_progress_projector_marks_running_tasks_cancelled_and_skips_noop_events():
+    projector = HostProgressProjector(_workflow())
+    assert projector.observe({"type": "start", "data": {}})["data"]["psop"]["steps"][0]["subtasks"][0]["status"] == "pending"
+    assert projector.observe({"type": "start", "data": {}}) is None
+    assert projector.observe({"type": "task_request", "data": {"step": "step_1", "subtask_index": 0}})
+    assert projector.observe({"type": "task_request", "data": {"step": "step_1", "subtask_index": 0}}) is None
+    cancelled = projector.observe({"type": "cancelled", "data": {}})
+    assert cancelled["data"]["psop"]["steps"][0]["subtasks"][0]["status"] == "cancelled"
+    assert projector.observe({"type": "complete", "data": {}}) is None
+
+
+def test_progress_projector_accepts_a_raw_workflow_mapping():
+    projector = HostProgressProjector({
+        "id": "wf-map",
+        "name": "Mapped workflow",
+        "description": "from a mapping",
+        "workflow_host": "Host Agent",
+        "steps": [
+            {
+                "name": "diagnose",
+                "type": "AnySuccess",
+                "layer": 2,
+                "context_from": ["prepare"],
+                "subtasks": [
+                    {"agent": "worker", "skill": "diagnose", "description": "check", "status": "SUCCESS"},
+                    {"agent": "backup", "status": "surprising"},
+                    "not-a-task",
+                ],
+                "next": [{"step": "merge", "condition": "ok"}],
+            },
+            "not-a-step",
+            {"name": "merge", "subtasks": [{"agent": "aggregator"}]},
+        ],
+    })
+    update = projector.observe({"type": "start", "data": None})
+    snapshot = update["data"]["psop"]
+    assert snapshot["id"] == "wf-map"
+    assert snapshot["name"] == "Mapped workflow"
+    assert snapshot["workflow_host"] == "Host Agent"
+    assert snapshot["steps"][0]["type"] == "AnySuccess"
+    assert snapshot["steps"][0]["layer"] == 2
+    assert snapshot["steps"][0]["context_from"] == ["prepare"]
+    assert snapshot["steps"][0]["next"] == [{"step": "merge", "condition": "ok"}]
+    assert snapshot["steps"][0]["subtasks"] == [
+        {"agent": "worker", "skill": "diagnose", "description": "check", "status": "success"},
+        {"agent": "backup", "skill": "", "description": "", "status": "pending"},
+    ]
+    assert snapshot["steps"][1] == {
+        "name": "merge", "type": "AllSuccess", "subtasks": [
+            {"agent": "aggregator", "skill": "", "description": "", "status": "pending"},
+        ], "next": [], "layer": 0, "context_from": None,
+    }
+    assert projector.observe({"type": "task_request", "data": {"step": "missing", "subtask_index": 0}}) is None
+    assert projector.observe({"type": "task_request", "data": {"step": "diagnose", "subtask_index": 9}}) is None
+
+
+def test_progress_projector_serializes_objects_and_mapping_edges():
+    workflow = SimpleNamespace(
+        id="wf-object", name="Object workflow", description="from an object", workflow_host="host",
+        steps=[SimpleNamespace(
+            name="local", step_type=SimpleNamespace(value="SelfLoop"), layer=1, context_from=None,
+            subtasks=[SimpleNamespace(
+                agent="host", skill="aggregate", description="merge",
+                status=SimpleNamespace(value="RUNNING"),
+            )],
+            next=[{"step": "endNode", "condition": "done"}],
+        )],
+    )
+    snapshot = HostProgressProjector(workflow).observe({"type": "start", "data": {}})["data"]["psop"]
+    assert snapshot["id"] == "wf-object"
+    assert snapshot["steps"][0]["type"] == "SelfLoop"
+    assert snapshot["steps"][0]["next"] == [{"step": "endNode", "condition": "done"}]
+    assert snapshot["steps"][0]["subtasks"][0] == {
+        "agent": "host", "skill": "aggregate", "description": "merge", "status": "running",
+    }
+
+
+def test_progress_projector_emits_independent_snapshots_and_handles_null_index():
+    projector = HostProgressProjector(_workflow())
+    initial = projector.observe({"type": "start", "data": {}})
+    running = projector.observe({"type": "task_request", "data": {"step": "step_1", "subtask_index": None}})
+    assert initial["data"]["psop"]["steps"][0]["subtasks"][0]["status"] == "pending"
+    assert running["data"]["psop"]["steps"][0]["subtasks"][0]["status"] == "running"
+    failed = projector.observe({"type": "error", "data": {"error": "terminal failure"}})
+    assert failed["data"]["psop"]["steps"][0]["subtasks"][0]["status"] == "failed"
+    assert projector.observe({"type": "complete", "data": {}}) is None
+
+
+def test_progress_projector_keeps_branch_failure_running_and_normalizes_null_text():
+    workflow = SimpleNamespace(
+        id="wf-null", name=None, description=None, workflow_host=None,
+        steps=[SimpleNamespace(
+            name=None, step_type=None, layer=0, context_from=None,
+            subtasks=[SimpleNamespace(agent=None, skill=None, description=None, status=None)],
+            next=[{"step": None, "condition": None}],
+        )],
+    )
+    projector = HostProgressProjector(workflow)
+    first = projector.observe({"type": "complete", "data": None})
+    assert first is not None
+    snapshot = first["data"]["psop"]
+    assert snapshot["name"] == "" and snapshot["description"] == ""
+    assert snapshot["steps"][0]["name"] == ""
+    assert snapshot["steps"][0]["next"] == [{"step": "", "condition": ""}]
+    assert snapshot["steps"][0]["subtasks"][0] == {
+        "agent": "", "skill": "", "description": "", "status": "pending",
+    }
+    branch_projector = HostProgressProjector(_workflow())
+    branch_projector.observe({"type": "start", "data": {}})
+    branch_projector.observe({"type": "task_request", "data": {"step": "step_1", "subtask_index": 0}})
+    assert branch_projector.observe({
+        "type": "error", "data": {"step": "step_1", "error_code": "workflow.step_failed"},
+    }) is None
+
+
+@pytest.mark.asyncio
+async def test_real_execute_psop_flattens_the_host_projector_events():
+    from workflow_engine import ControlPoint, execute_psop
+    from workflow_engine.core.models import TaskResult, Workflow, WorkflowStep
+
+    workflow = Workflow(
+        id="wf-runner", name="Runner workflow",
+        steps=[WorkflowStep(
+            name="local", step_type=StepType.SELF_LOOP,
+            subtasks=[Task(agent="host", description="run locally")], next=[],
+        )],
+    )
+    projector = HostProgressProjector(workflow)
+
+    class LocalTasks(ControlPoint):
+        async def on_self_task(self, request):
+            return TaskResult(success=True, outputs=())
+
+    def on_event(event):
+        update = projector.observe(event)
+        return [update, event] if update is not None else event
+
+    events = [event async for event in execute_psop(
+        psop=workflow, agent_cards=[], control_point=LocalTasks(), on_event=on_event,
+    )]
+    assert [event["type"] for event in events[:2]] == ["psop_update", "start"]
+    updates = [event["data"]["psop"] for event in events if event["type"] == "psop_update"]
+    assert [update["steps"][0]["subtasks"][0]["status"] for update in updates] == [
+        "pending", "running", "success",
+    ]
+    assert events[-1]["type"] == "close"
+
+
+@pytest.mark.parametrize(
+    "metadata, role_dispatch, expected",
+    [
+        ({}, False, True),
+        ({"__orch_psop__": "{}"}, False, False),
+        ({"__orch_psop_id__": "wf-1"}, False, False),
+        ({"__orch_binding__": "{}"}, True, False),
+        ({"__orch_psop__": "{}", "__orch_binding__": "{}"}, True, False),
+    ],
+)
+def test_host_projection_is_limited_to_host_resolved_dispatch(metadata, role_dispatch, expected):
+    assert _host_projects_progress(metadata, role_dispatch) is expected
+
+
+def test_progress_projector_ignores_unknown_status_and_keeps_running():
+    projector = HostProgressProjector(_workflow())
+    projector.initial_event()
+    projector.observe({"type": "task_request", "data": {"step": "step_1", "subtask_index": 0}})
+    assert projector.observe({
+        "type": "task_status_changed", "data": {"step": "step_1", "subtask_index": 0, "status": "skipped"},
+    }) is None
+    assert projector.observe({
+        "type": "task_status_changed", "data": {"step": "step_1", "subtask_index": 0},
+    }) is None
+    assert projector.observe({"type": "cancelled", "data": {}})["data"]["psop"]["steps"][0]["subtasks"][0]["status"] == "cancelled"
