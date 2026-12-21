@@ -31,7 +31,7 @@ import json
 import os
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import suppress
 from pathlib import Path
 
@@ -44,7 +44,7 @@ from workflow_engine.client.agentcard_normalizer import agent_card_name
 from host_agent.dispatch_proof import PSOP_REVISION_KEY, write_center_dispatch_proof
 from host_agent.dispatch_auth import PROOF_KEY, DispatchValidationError, sign_dispatch
 from orchestrate.core.catalog_gate import has_role_tasks
-from orchestrate.core.model.psop import PSOP
+from orchestrate.core.model.psop import PSOP, TaskStatus
 from orchestrate.core.model.role_execution_snapshot import binding_metadata
 from orchestrate.core.shared_handlers import SharedHandlers
 from orchestrate.persistence.errors import RoleReferenceError
@@ -104,7 +104,7 @@ def _role_dispatch_metadata(snapshot) -> dict:
 class OrchestrationEngine:
     """Thin orchestration channel -- PSOP preview + A2A-T dispatch + event forward."""
 
-    def __init__(self, agent_cards, target_agent: str = None, lang: str = None, *, select_template: bool = True):
+    def __init__(self, agent_cards, target_agent: str | None = None, lang: str | None = None, *, select_template: bool = True):
         from common.util.config_util import get_conf
 
         self.lang = lang or "zh"
@@ -365,24 +365,28 @@ class OrchestrationEngine:
                 if sdk_event_json:
                     try:
                         event = json.loads(sdk_event_json)
-                        if event.get("type") in {"complete", "error", "cancelled"}:
-                            terminal_emitted = True
-                        if event.get("type") == "task_status_changed" and psop_model:
-                            for shaped in self._shape_psop_update(event, psop_model):
-                                yield shaped
-                        else:
-                            yield event
-                    except (json.JSONDecodeError, TypeError) as e:
-                        logger.warning(f"[Orchestration] Failed to parse __sdk_event__: {e}")
+                    except (json.JSONDecodeError, TypeError) as error:
+                        logger.warning("[Orchestration] Invalid SDK event: {}", error)
+                        continue
+                    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                        logger.warning("[Orchestration] Invalid SDK event envelope")
+                        continue
                 else:
                     task_state = str(response.task_state or "").upper()
                     if "CANCEL" in task_state:
-                        yield {"type": "cancelled", "data": {"reason": "Host Agent task cancelled"}, "timestamp": time.time()}
+                        event = {"type": "cancelled", "data": {"reason": "Host Agent task cancelled"}}
                     elif "FAILED" in task_state or "REJECTED" in task_state:
-                        yield {"type": "error", "data": {"error": "Host Agent task failed"}, "timestamp": time.time()}
+                        event = {"type": "error", "data": {"error": "Host Agent task failed"}}
                     elif "COMPLETED" in task_state and not terminal_emitted:
-                        terminal_emitted = True
-                        yield {"type": "complete", "data": {}, "timestamp": time.time()}
+                        event = {"type": "complete", "data": {}}
+                    else:
+                        continue
+                    event["timestamp"] = time.time()
+
+                if event["type"] in {"complete", "error", "cancelled"}:
+                    terminal_emitted = True
+                for shaped in self._shape_psop_update(event, psop_model):
+                    yield shaped
 
         except Exception as e:
             logger.error(f"[Orchestration] Workflow execution failed: {e}", exc_info=True)
@@ -395,21 +399,46 @@ class OrchestrationEngine:
             with suppress(Exception):
                 await engine_client.close()
 
-    def _shape_psop_update(self, event: dict, psop_model) -> list:
-        """Inject psop_update before task_status_changed for live graph updates."""
-        from orchestrate.core.model.psop import TaskStatus as PSOPTaskStatus
-        d = event.get("data", {})
-        step_name = d.get("step")
-        subtask_index = d.get("subtask_index", 0)
-        status_str = d.get("status", "pending")
-        try:
-            status = PSOPTaskStatus(status_str)
-        except Exception:
-            status = PSOPTaskStatus.PENDING
-        for s in psop_model.steps:
-            if s.name == step_name:
-                if 0 <= subtask_index < len(s.subtasks):
-                    s.subtasks[subtask_index].status = status
-                break
-        yield {"type": "psop_update", "data": {"psop": psop_model.model_dump(mode="json")}, "timestamp": time.time()}
+    @staticmethod
+    def _shape_psop_update(event: dict, psop_model: PSOP | None) -> Iterator[dict]:
+        """Emit a live snapshot before the original event, including terminal cancellation."""
+        if psop_model is not None and _apply_task_progress(psop_model, event):
+            yield {
+                "type": "psop_update",
+                "data": {"psop": psop_model.model_dump(mode="json")},
+                "timestamp": time.time(),
+            }
         yield event
+
+
+def _apply_task_progress(psop: PSOP, event: dict) -> bool:
+    """Update the run's private copy. SDK task IDs are not template task IDs."""
+    kind = event.get("type")
+    if kind == "cancelled":
+        changed = False
+        for step in psop.steps:
+            for task in step.subtasks:
+                if task.status == TaskStatus.RUNNING:
+                    task.status = TaskStatus.CANCELLED
+                    changed = True
+        return changed
+
+    data = event.get("data")
+    if kind not in {"task_request", "task_status_changed"} or not isinstance(data, dict):
+        return False
+    step = next((item for item in psop.steps if item.name == data.get("step")), None)
+    if step is None:
+        return False
+    index = data.get("subtask_index", 0 if len(step.subtasks) == 1 else None)
+    if type(index) is not int or not 0 <= index < len(step.subtasks):
+        return False
+    raw = "running" if kind == "task_request" else data.get("status")
+    try:
+        status = TaskStatus(str(raw).strip().lower())
+    except ValueError:
+        return False
+    task = step.subtasks[index]
+    if task.status == status:
+        return False
+    task.status = status
+    return True

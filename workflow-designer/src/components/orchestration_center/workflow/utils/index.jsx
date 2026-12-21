@@ -32,6 +32,7 @@ export const BACKEND_STATUS = {
     PENDING: 'pending',
     RUNNING: 'running',
     SUCCESS: 'success',
+    CANCELLED: 'cancelled',
     FAILED: 'failed'
 };
 
@@ -40,9 +41,24 @@ export const normalizeStatus = (status) => {
     if (s.includes('run') || s === 'executing' || s === 'active' || s === 'processing' || s === 'started' || s === 'running') return BACKEND_STATUS.RUNNING;
     if (s.includes('success') || s === 'completed' || s === 'executed' || s === 'finished') return BACKEND_STATUS.SUCCESS;
     if (s.includes('fail') || s === 'error' || s === 'stopped') return BACKEND_STATUS.FAILED;
+    if (s === 'cancelled' || s === 'canceled') return BACKEND_STATUS.CANCELLED;
     return BACKEND_STATUS.PENDING;
 };
 
+
+// AnySuccess cancels its remaining tasks when the first result succeeds.
+const stepStatus = (type, tasks) => {
+    const { PENDING, RUNNING, SUCCESS, FAILED, CANCELLED } = BACKEND_STATUS;
+    const states = new Set(tasks.map(task => normalizeStatus(task.status)));
+    if (!states.size) return PENDING;
+    const any = type === 'AnySuccess';
+    if (any && states.has(SUCCESS)) return SUCCESS;
+    if (states.has(RUNNING)) return RUNNING;
+    if (any && states.has(PENDING)) return PENDING;
+    if (states.has(FAILED)) return FAILED;
+    if (states.has(CANCELLED)) return CANCELLED;
+    return states.has(PENDING) ? PENDING : SUCCESS;
+};
 
 /**
  * 2. Dagre Automatic typesetting logic
@@ -167,10 +183,7 @@ export const transformWorkflowToReactFlow = (rawInput) => {
 
         const agents = subtasks.map(t => t.agent).join(', ');
         const skills = subtasks.map(t => t.skill).join(', ');
-        const nodeStatus = subtasks.some(t => normalizeStatus(t.status) === BACKEND_STATUS.RUNNING)
-            ? BACKEND_STATUS.RUNNING
-            : (subtasks.every(t => normalizeStatus(t.status) === BACKEND_STATUS.SUCCESS) ? BACKEND_STATUS.SUCCESS : BACKEND_STATUS.PENDING);
-
+        const nodeStatus = stepStatus(step.type, subtasks);
 
         nodes.push({
             id: nodeId,

@@ -22,6 +22,7 @@ import {
     Background,
     MarkerType,
     useReactFlow,
+    useUpdateNodeInternals,
     useNodesState,
     useEdgesState,
     addEdge,
@@ -61,6 +62,7 @@ const edgeTypes = {
 };
 
 const STATUS_CHIP = {
+    cancelled: { dot: 'bg-amber-500', chip: 'border-amber-500/40 bg-amber-500/10 text-amber-500' },
     success: { dot: 'bg-emerald-500', chip: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500' },
     running: { dot: 'bg-blue-500 animate-pulse', chip: 'border-blue-500/40 bg-blue-500/10 text-blue-500' },
     failed: { dot: 'bg-rose-500', chip: 'border-rose-500/40 bg-rose-500/10 text-rose-500' },
@@ -71,6 +73,7 @@ const normalizeStatusKey = (status) => {
     const s = String(status || '').toLowerCase().trim();
     if (['running', 'current', 'executing', 'active'].includes(s)) return 'running';
     if (['success', 'completed', 'executed', 'finished'].includes(s)) return 'success';
+    if (['cancelled', 'canceled'].includes(s)) return 'cancelled';
     if (['failed', 'error', 'stopped'].includes(s)) return 'failed';
     return 'pending';
 };
@@ -93,7 +96,7 @@ const StatusPill = ({ status, isDark, t }) => {
         <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[10px] font-bold ${meta.chip}`}>
             <span className={`w-1.5 h-1.5 rounded-full ${meta.dot}`} />
             {t(`workflow.panel.status_${key}`)}
-            {status && !['running', 'success', 'failed', 'pending'].includes(String(status).toLowerCase()) && (
+            {status && !['running', 'success', 'failed', 'cancelled', 'pending'].includes(String(status).toLowerCase()) && (
                 <span className="opacity-60 font-medium">{String(status).toLowerCase()}</span>
             )}
         </span>
@@ -373,6 +376,7 @@ const FlowInner = ({
     const { t } = useTranslation();
     const registryMap = useAgentRegistryStatus();
     const { screenToFlowPosition, fitView, setCenter, getNode } = useReactFlow();
+    const updateNodeInternals = useUpdateNodeInternals();
     const [rfInstance, setRfInstance] = useState(null);
 
     const themeClasses = useMemo(() => ({
@@ -477,61 +481,29 @@ const FlowInner = ({
             });
         });
 
-        const sourceOutgoingStats = new Map();
-        viewEdges.forEach(edge => {
-            const targetNode = nodeMap.get(edge.target);
-            if (!targetNode) return;
-            if (!sourceOutgoingStats.has(edge.source)) {
-                sourceOutgoingStats.set(edge.source, { hasExecutedChild: false });
-            }
-            const stats = sourceOutgoingStats.get(edge.source);
-            if (['executed', 'success'].includes(targetNode.status) && targetNode.type !== 'endNode') {
-                stats.hasExecutedChild = true;
-            }
-        });
+        const continuing = new Set(viewEdges.filter(edge => {
+            const target = nodeMap.get(edge.target);
+            return target && target.type !== 'endNode' && edge.target !== 'END_OF_WORKFLOW'
+                && normalizeStatus(target.status) !== BACKEND_STATUS.PENDING;
+        }).map(edge => edge.source));
 
         return viewEdges.map(edge => {
             const sourceNode = nodeMap.get(edge.source);
             const targetNode = nodeMap.get(edge.target);
-            const sourceStats = sourceOutgoingStats.get(edge.source);
 
-            if (!sourceNode || !targetNode) {
-                if (edge.target === 'END_OF_WORKFLOW' && sourceNode && ['executed', 'success'].includes(sourceNode.status)) {
-                    return {
-                        ...edge,
-                        type: 'custom',
-                        animated: true,
-                        style: { ...edge.style, stroke: themeClasses.activeEdgeColor, strokeWidth: 3, opacity: 1 },
-                        markerEnd: { type: MarkerType.ArrowClosed, color: themeClasses.activeEdgeColor },
-                        zIndex: 10,
-                    };
-                }
-                return {
-                ...edge,
-                type: 'custom',
-                style: { ...edge.style, stroke: themeClasses.inactiveEdgeColor, strokeWidth: 2, opacity: 0.5 },
-                markerEnd: { type: MarkerType.ArrowClosed, color: themeClasses.inactiveEdgeColor }
-                };
-            }
-
-            const isSourcePassed = ['executed', 'current', 'success', 'running'].includes(sourceNode.status) || sourceNode.type === 'startNode' || sourceNode.id === 'START_NODE';
-            const isTargetActive = ['executed', 'current', 'success', 'running', 'failed'].includes(targetNode.status);
-            let isActive = isSourcePassed && isTargetActive;
-
-            if (isActive && (targetNode.type === 'endNode' || targetNode.id === 'END_OF_WORKFLOW' || ['current', 'running'].includes(targetNode.status))) {
-                if (sourceStats && sourceStats.hasExecutedChild) isActive = false;
-            }
-
-            if (!isActive && edge.target === 'END_OF_WORKFLOW' && ['executed', 'success'].includes(sourceNode.status)) {
-                isActive = true;
-            }
+            const sourcePassed = sourceNode?.type === 'startNode'
+                || ['executed', 'success'].includes(sourceNode?.status);
+            const targetRunning = ['current', 'running'].includes(targetNode?.status);
+            const targetReached = targetRunning || ['executed', 'success', 'failed', 'cancelled'].includes(targetNode?.status);
+            const isEnd = targetNode?.type === 'endNode' || edge.target === 'END_OF_WORKFLOW';
+            const isActive = sourcePassed && (isEnd ? !continuing.has(edge.source) : targetReached);
 
             return {
                 ...edge,
                 type: 'custom',
                 label: edge.label || null,
                 data: { ...edge.data, condition: edge.data?.condition || edge.label || '' },
-                animated: true,
+                animated: isActive && targetRunning,
                 style: {
                     ...edge.style,
                     stroke: isActive ? themeClasses.activeEdgeColor : themeClasses.inactiveEdgeColor,
@@ -565,6 +537,14 @@ const FlowInner = ({
             setViewPositionEdges(processedEdges);
         }
     }, [processedEdges, mode]);
+
+    // Snapshot replacement can keep the same dimensions, so ResizeObserver
+    // alone cannot restore the handle bounds needed to draw the edges.
+    useEffect(() => {
+        if (mode === 'view' && viewPositionNodes.length) {
+            updateNodeInternals(viewPositionNodes.map(node => node.id));
+        }
+    }, [mode, viewPositionNodes, updateNodeInternals]);
 
     const lastCenteredNodeId = useRef(null);
 

@@ -43,6 +43,13 @@ def relay(monkeypatch, sample_psop_dict):
                 event_type="status_update", task_id="task-1", context_id="ctx-1",
                 task_state="TASK_STATE_WORKING",
                 metadata={"__sdk_event__": json.dumps({
+                    "type": "task_request", "data": {"step": "step1", "subtask_index": 0},
+                })},
+            )
+            yield A2AStreamEvent(
+                event_type="status_update", task_id="task-1", context_id="ctx-1",
+                task_state="TASK_STATE_WORKING",
+                metadata={"__sdk_event__": json.dumps({
                     "type": "task_status_changed",
                     "data": {"step": "step1", "subtask_index": 0, "status": "success"},
                 })},
@@ -173,6 +180,8 @@ async def test_execute_by_id_keeps_requested_snapshot_and_record(relay, endpoint
     assert relay.records[0].psop_id == "requested-A"
     assert relay.records[0].final_psop["id"] == "requested-A"
     assert relay.records[0].status.value == "success"
+    assert [event["data"]["psop"]["steps"][0]["subtasks"][0]["status"]
+            for event in events if event["type"] == "psop_update"] == ["pending", "running", "success"]
     assert {event["data"]["psop"]["id"] for event in events if event["type"] == "psop_update"} == {"requested-A"}
     assert events[-1]["type"] == "complete"
     assert relay.client.closed

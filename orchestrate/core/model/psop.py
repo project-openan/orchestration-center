@@ -35,6 +35,7 @@ class TaskStatus(str, Enum):
     RUNNING = "running"
     SUCCESS = "success"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 class StepType(str, Enum):
@@ -175,7 +176,7 @@ class PSOP(BaseModel):
 
     @model_validator(mode="after")
     def validate_role_bindings(self):
-        groups = {}
+        groups: dict[str, tuple[str, str | None]] = {}
         task_ids = set()
         has_roles = any(t.binding == "role" for s in self.steps for t in s.subtasks)
         if not has_roles:

@@ -609,7 +609,7 @@ SOP 文件在 multipart 表单字段中携带相同选项；SOP JSON 将选项�
 | 事件族 | 含义与消费方式 |
 | --- | --- |
 | `start` | 搜索、加载或下发阶段，可能多次出现；存在时读取 `data.phase`。 |
-| `psop_update` | `data.psop` 中的工作流快照，兼容对象或序列化 JSON。 |
+| `psop_update` | `data.psop` 中的工作流快照，兼容对象或序列化 JSON。 任务按步骤名和子任务下标定位。中心在转发 `task_request` 前将任务标记为 `running`，再根据 `task_status_changed` 更新状态。工作流取消时，仅将运行中的任务标记为 `cancelled`。 |
 | SDK 事件 | 原样转发任务、步骤、Agent、路由、协商、通知和授权等事件，不是固定十一种；未知类型应安全忽略或记录类型。 |
 | `step_failed` | 命名步骤失败。只结束 `data.step` 对应的步骤，其他并行步骤仍可返回结果。等待工作流终态后再结束订阅。 |
 | `complete`、`error`、`cancelled` | 执行终态，取消不代表成功；错误说明可能在 data 或顶层 message。 |
