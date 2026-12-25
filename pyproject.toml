@@ -1,6 +1,6 @@
  [build-system]
  requires = ["setuptools>=68.0", "wheel"]
- build-backend = "setuptools.backends._legacy:_Backend"
+ build-backend = "setuptools.build_meta"
  
  [project]
  name = "orchestration-center"
@@ -24,7 +24,18 @@ dependencies = [
      "psycopg2-binary>=2.9.10",
      "PyMySQL>=1.1.0,<2",
      "DBUtils>=3.0,<4",
+     "rfc8785>=0.1.4",
+     "cryptography>=41.0.0",
+     "bcrypt>=4.0",
  ]
+ 
+ [tool.setuptools.packages.find]
+ include = ["common*", "database*", "host_agent*", "orchestrate*"]
+ 
+ [tool.setuptools.package-data]
+ database = ["seed_data/psop/*.json"]
+ host_agent = ["locales/*.json"]
+ "orchestrate.sandbox" = ["locales/*.json"]
  
  [project.optional-dependencies]
  dev = [
