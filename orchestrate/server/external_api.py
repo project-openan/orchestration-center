@@ -52,6 +52,7 @@ from orchestrate.persistence.execution_observation import observation_store_for_
 from loguru import logger
 from pydantic import BaseModel, Field, ValidationError
 
+from common.util.upload_util import read_upload_limited
 from common.config import FLOW_CTL_START_PROCESS_STREAM, FLOW_CTL_PLAN, FLOW_CTL_GENERATE_PSOP, MAX_FILE_SIZE_BYTES
 from orchestrate.core.bpmn_converter import psop_to_bpmn, bpmn_content_disposition
 from orchestrate.handlers.dispatch import get_storage_handler
@@ -191,9 +192,7 @@ async def generate_sop(request, *, file=None, name=None, binding=None, catalog_v
             filename = file.filename or ""
             if not re.match(r'^[\w\-. ]{1,128}\.(pdf|txt|md)$', filename, re.IGNORECASE):
                 raise HTTPException(status_code=400, detail=f"Invalid filename: {filename}")
-            content = await file.read()
-            if len(content) > MAX_FILE_SIZE_BYTES:
-                raise HTTPException(status_code=413, detail="File too large")
+            content = await read_upload_limited(file, MAX_FILE_SIZE_BYTES, "File too large")
 
             ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
 
