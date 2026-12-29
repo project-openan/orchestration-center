@@ -46,6 +46,7 @@ from starlette import status
 from starlette.datastructures import UploadFile as FormUploadFile
 from starlette.responses import Response
 
+from common.util.upload_util import read_upload_limited
 from common.config import (
     MAX_URL_LENGTH, MAX_REQUEST_BODY_SIZE, MAX_FILE_SIZE_BYTES, CONN_MAX, CONN_TIMEOUT,
     FLOW_CTL_PARALLEL_RETRIEVE_PSOP, FLOW_CTL_PARALLEL_GENERATE_PSOP,
@@ -752,11 +753,10 @@ async def parse_pdf(
 
         with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp:
             tmp_file_path = tmp.name
-            content = await file.read()
+            content = await read_upload_limited(
+                file, MAX_FILE_SIZE_BYTES,
+                f"File size exceeds maximum allowed {MAX_FILE_SIZE_BYTES // (1024*1024)} MB")
 
-        if len(content) > MAX_FILE_SIZE_BYTES:
-            raise HTTPException(status_code=413,
-                detail=f"File size exceeds maximum allowed {MAX_FILE_SIZE_BYTES // (1024*1024)} MB")
         if len(content) < 5 or content[:5] != b'%PDF-':
             raise HTTPException(status_code=400, detail="File is not a valid PDF")
 
@@ -1529,7 +1529,7 @@ async def legacy_agent_cards():
     return RedirectResponse(url="/rest/v1/orchestrate/agent-cards", status_code=308)
 
 @app.get("/psops")
-async def legacy_list_workflows(limit: int = 10, _: Any = Depends(RateLimiter(config, "list_workflows"))):
+async def legacy_list_workflows(limit: int = Query(10, ge=1, le=100, description="Max workflows to return"), _: Any = Depends(RateLimiter(config, "list_workflows"))):
     recent = SharedHandlers.retrieval().list_recent_workflows(limit=limit, workflow_type='psop')
     return {"code": 200, "message": "success", "data": [wf.to_dict() for wf in recent]}
 
